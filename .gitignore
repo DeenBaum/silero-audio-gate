@@ -1,0 +1,41 @@
+# Python-Umgebungen
+.venv*/
+venv/
+env/
+
+# Python-Cache und Testartefakte
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+
+# PyInstaller-Build-Ausgaben
+build/
+build_*/
+dist/
+dist_*/
+*.manifest.tmp
+
+# Laufzeit-/Testdateien
+*.log
+*.tmp
+*.download
+selftest*.txt
+tray-test*.txt
+models/*.download
+
+# Modell (nicht im Repository; vor Build/Start herunterladen, siehe README)
+models/silero_vad.onnx
+models/*.onnx
+
+# Betriebssystem / Editor
+.DS_Store
+Thumbs.db
+desktop.ini
+.idea/
+.vscode/
+*.swp
+*~
