@@ -338,15 +338,23 @@ device (e.g. speakers/headphones).
 ## How it works
 
 ```
-Input ──► 10 ms blocks ──┬─► VAD branch: resample to 16 kHz mono
-                         │              └─► Silero VAD (512 samples = 32 ms)
-                         │                    └─► hysteresis + hangover
-                         └─► Gate: speech active?  yes ─► output (incl. pre-roll buffer)
-                                                    no  ─► nothing (output writes 0.0)
+Input ──► 10 ms blocks ──► optional DPDFNet noise suppression (mono, model rate)
+                               │
+                               ├─► VAD branch: resample to 16 kHz mono
+                               │              └─► Silero VAD (512 samples = 32 ms)
+                               │                    └─► hysteresis + hangover
+                               └─► Gate: speech active?  yes ─► output (incl. pre-roll buffer)
+                                                          no  ─► nothing (output writes 0.0)
 ```
 
 - Audio is processed in 10 ms blocks (input and output). The VAD runs on 16 kHz mono
   and returns a speech probability every 32 ms.
+- **Noise suppression (optional):** when enabled, DPDFNet runs **before the VAD** on
+  the mono signal. The VAD therefore sees the denoised audio, and the denoised audio
+  is what gets gated and forwarded. It is controlled by its own checkbox and stays
+  active independently of the gate (also with “Disable gate” / passthrough). The
+  denoiser adds about 40 ms of algorithmic delay; stereo input is downmixed to mono
+  and the denoised signal is output on all output channels.
 - **Speech threshold** (default `0.50`): “speech” starts at this value. A lower
   threshold (`threshold − 0.15`) applies for ending speech so short pauses do not
   make detection flicker.
@@ -362,15 +370,53 @@ Input ──► 10 ms blocks ──┬─► VAD branch: resample to 16 kHz mono
 - Between speech passages, the program outputs silence (the output stream stays
   active). Silence between sentences is therefore removed; that is the purpose of
   the gate.
-- Audio is not modified in the gate section (no gain, no noise gating, no
-  filtering). Only when necessary:
+- Apart from the optional noise suppression, audio is not modified in the gate
+  section (no gain, no noise gating, no filtering). Only when necessary:
   - **Channel count:** mono input is placed on both output channels; stereo stays
-    stereo; for mono output, the channels are averaged.
+    stereo; for mono output, the channels are averaged. With noise suppression
+    enabled, the mono-denoised signal is placed on all output channels.
   - **Sample rate:** if input and output rates differ (e.g. webcam 16 kHz → cable
     48 kHz), the output is resampled with `soxr` in high quality. At equal rates,
     no resampling takes place.
-- Everything runs locally and offline (once the model is available). No audio data
-  is stored or transmitted.
+- Everything runs locally and offline (once the models are available). No audio
+  data is stored or transmitted.
+
+## Noise suppression (DPDFNet)
+
+An optional noise suppressor based on **DPDFNet** (Ceva-IP) can be enabled with
+the checkbox **“Noise suppression (DPDFNet, before VAD)”**. The model is selected
+in the dropdown next to it. The suppressor runs **before the VAD/gate**, so the
+gate sees denoised audio and the denoised signal is what reaches the output. It
+is a separate switch: **“Disable gate”** does not turn it off.
+
+| Selection | Model ID | Native rate | ONNX size | Notes |
+|---|---|---|---|---|
+| `DPDFNet-2 (48 kHz)` *(default)* | `dpdfnet2_48khz_hr` | 48 kHz | ~10.5 MB | Full-band, good quality/CPU balance |
+| `DPDFNet-8 (48 kHz)` | `dpdfnet8_48khz_hr` | 48 kHz | ~14.9 MB | Full-band, highest quality, higher CPU load |
+| `DPDFNet Baseline (16 kHz)` | `baseline` | 16 kHz | ~8.7 MB | Fastest 16 kHz model |
+| `DPDFNet-2 (16 kHz)` | `dpdfnet2` | 16 kHz | ~10.2 MB | Balanced 16 kHz model |
+| `DPDFNet-4 (16 kHz)` | `dpdfnet4` | 16 kHz | ~11.6 MB | Higher-quality 16 kHz model |
+| `DPDFNet-8 (16 kHz)` | `dpdfnet8` | 16 kHz | ~14.5 MB | Highest-quality 16 kHz model |
+
+- **Download:** the models are **not** part of the repository (see `.gitignore`).
+  When noise suppression is enabled for the first time, the selected model is
+  downloaded automatically to
+  `%LOCALAPPDATA%\SileroVADAudioGate\models\dpdfnet\` (Linux:
+  `~/.local/share/SileroVADAudioGate/models/dpdfnet/`) and verified (file size and
+  SHA-256). Manual download: `https://huggingface.co/Ceva-IP/DPDFNet/resolve/main/onnx/<file>.onnx`
+  (e.g. `dpdfnet2_48khz_hr.onnx`) into that folder.
+- **Sample rates:** the 48 kHz HR models process full-band audio directly. The
+  16 kHz models resample the input to 16 kHz and back, so frequencies above 8 kHz
+  are not present in the output (fine for voice chat, not full-band).
+- **Latency:** the streaming frontend adds about **40 ms** (20 ms window + hop).
+  This is added to the gate latency while noise suppression is enabled.
+- **CPU:** measured on this machine (single core, 48 kHz, one stream): DPDFNet-2
+  48 kHz ≈ 0.15× real time (≈ 15 % of one core), DPDFNet-8 48 kHz ≈ 0.38×,
+  DPDFNet-4 16 kHz ≈ 0.17×. If audio drops out, choose a smaller model.
+- **Mono:** DPDFNet processes one channel; stereo input is downmixed to mono and
+  the denoised mono signal is written to all output channels.
+- The model and variant can only be changed while the program is stopped (like
+  the other settings).
 
 ## Settings
 
@@ -379,6 +425,8 @@ Input ──► 10 ms blocks ──┬─► VAD branch: resample to 16 kHz mono
 | Speech threshold | 0.50 | 0.01–0.99. Lower = more sensitive (more false triggers with noise), higher = stricter. |
 | Pre-roll max. | 250 ms | 0–2000 ms. Upper bound for the adaptive pre-roll buffer; protects word beginnings. Smaller = less latency (0 = maximum latency reduction, word beginnings may be cut off). |
 | Hangover | 300 ms | 0–2000 ms. Keeps the gate open after the last speech, protects sentence endings; does not increase runtime latency. |
+| Noise suppression | off | Enables DPDFNet noise suppression before the VAD/gate (independent of “Disable gate”). |
+| Noise suppression model | DPDFNet-2 (48 kHz) | DPDFNet variant (see table above); downloaded automatically if missing. |
 
 The settings can only be changed while the program is stopped.
 
@@ -389,6 +437,7 @@ Windows 11, 48 kHz, VB-CABLE with default settings:
 
 | Section | Typical latency | Adjustment |
 |---|---|---|
+| DPDFNet noise suppression (optional) | about 0.04 s (20 ms window + hop) | disable noise suppression if not needed |
 | VAD gate incl. adaptive pre-roll | about 0.08–0.12 s (with pre-roll max. 250 ms; without pre-roll about 0.06 s) | lower “Pre-roll max.” (e.g. 80–100 ms) |
 | WASAPI streams (input + output, shared mode) | about 2 × 22 ms | little; `latency='low'` is already the minimum here |
 | VB-CABLE (default latency 7168 samples) | about 0.10–0.15 s | lower in the VB-CABLE Control Panel (biggest gain) |
@@ -451,6 +500,18 @@ takes place.
 - **No virtual cable in the output list:** The program also works with normal
   outputs (e.g. speakers). To provide a microphone for other programs, install
   VB-CABLE and then click “Refresh devices” (refresh devices).
+- **Noise suppression model cannot be downloaded:** Check the internet connection
+  or download the ONNX file manually from
+  `https://huggingface.co/Ceva-IP/DPDFNet/resolve/main/onnx/<file>.onnx` and place
+  it in `%LOCALAPPDATA%\SileroVADAudioGate\models\dpdfnet\` (the exact path is
+  shown in the error message).
+- **Dropouts / high CPU with noise suppression:** Choose `DPDFNet-2 (48 kHz)` or
+  `DPDFNet Baseline (16 kHz)` instead of `DPDFNet-8`; DPDFNet-8 needs about 2.5×
+  the CPU of DPDFNet-2 at 48 kHz.
+- **Noise suppression seems to do nothing:** It is independent of “Disable gate”;
+  check the checkbox “Noise suppression (DPDFNet, before VAD)” and the status line
+  (it shows the active model while running). The 16 kHz models remove frequencies
+  above 8 kHz – use a 48 kHz HR model for full-band audio.
 
 ## Files
 
@@ -465,6 +526,8 @@ takes place.
 | `assets\icon.ico`, `assets\icon.png` | Application icon for EXE/window/taskbar and tray/Linux |
 | `tools\make_icon.py` | Regenerates the icon files (requires Pillow) |
 | `models/silero_vad.onnx` | Silero VAD model (v6.3, ONNX) – **not in Git** (see `.gitignore`); download before building or let the app fetch it automatically (see “Downloading the model”) |
+| `third_party\dpdfnet\LICENSE` | Apache-2.0 license of DPDFNet / dpdfnet (noise suppression) |
+| `%LOCALAPPDATA%\SileroVADAudioGate\models\dpdfnet\*.onnx` | DPDFNet noise suppression models – **not in Git**; downloaded automatically on first use of a variant |
 | `README.md`, `README_de.md` | English and German documentation |
 | `LICENSE` | MIT license for this project |
 | `.gitignore` | Ignores virtual environments, caches and build outputs (`dist/`, `build/`), among other things |
@@ -476,6 +539,12 @@ takes place.
   commit `57053ec…`, v6.3) and is not in Git (see “Downloading the model (Silero
   VAD)”). If the file is missing, the program downloads it from there on startup;
   for a build it must be present at `models/silero_vad.onnx` beforehand.
+- **DPDFNet** (noise suppression) – <https://github.com/ceva-ip/DPDFNet>,
+  models on <https://huggingface.co/Ceva-IP/DPDFNet>, **Apache-2.0** (Ceva-IP).
+  The ONNX models are not in Git; they are downloaded on demand. The streaming
+  STFT frontend in `vad_audio_gate.py` (`DPDFNetDenoiser`) is adapted from the
+  `dpdfnet` Python package 0.6.0 (Apache-2.0); the license text is in
+  [`third_party/dpdfnet/LICENSE`](third_party/dpdfnet/LICENSE).
 - `sounddevice` (MIT), `numpy` (BSD-3-Clause), `onnxruntime` (MIT),
   `soxr` (LGPL-2.1-or-later), `pystray` (LGPL-3.0), `Pillow` (MIT-CMU),
   `python-xlib` (LGPL-2.1, Linux only) – their respective licenses apply.
@@ -489,10 +558,11 @@ The project's own source code, documentation and project assets (including
 see [`LICENSE`](LICENSE).
 
 The third-party components used or bundled in an EXE built with `build_exe.bat`
-(Silero VAD model, `sounddevice`, `numpy`, `onnxruntime`, `soxr`, `pystray`,
-`Pillow`, `python-xlib`, PyInstaller runtime) remain under their own licenses (see
-above). The MIT license of this project does not replace them; when redistributing
-the EXE, the terms of the third-party components must also be observed.
+(Silero VAD model, DPDFNet models and adapted streaming frontend, `sounddevice`,
+`numpy`, `onnxruntime`, `soxr`, `pystray`, `Pillow`, `python-xlib`, PyInstaller
+runtime) remain under their own licenses (see above). The MIT license of this
+project does not replace them; when redistributing the EXE, the terms of the
+third-party components must also be observed.
 
 ## Legal notice
 

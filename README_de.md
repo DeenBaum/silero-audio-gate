@@ -348,15 +348,24 @@ normales Wiedergabegerät (z. B. Lautsprecher/Kopfhörer) erfolgen.
 ## Funktionsweise
 
 ```
-Eingang ─► 10-ms-Blöcke ─┬─► VAD-Zweig: Resampling auf 16 kHz Mono
-                         │              └─► Silero VAD (512 Samples = 32 ms)
-                         │                    └─► Hysterese + Nachlauf
-                         └─► Gate: Sprache aktiv?  ja ─► Ausgang (inkl. Vorlauf-Puffer)
-                                                   nein ─► nichts (Ausgang schreibt 0.0)
+Eingang ─► 10-ms-Blöcke ─► optionale DPDFNet-Rauschunterdrückung (Mono, Modellrate)
+                               │
+                               ├─► VAD-Zweig: Resampling auf 16 kHz Mono
+                               │              └─► Silero VAD (512 Samples = 32 ms)
+                               │                    └─► Hysterese + Nachlauf
+                               └─► Gate: Sprache aktiv?  ja ─► Ausgang (inkl. Vorlauf-Puffer)
+                                                         nein ─► nichts (Ausgang schreibt 0.0)
 ```
 
 - Audio wird in 10-ms-Blöcken verarbeitet (Eingang und Ausgang). Das VAD läuft
   auf 16 kHz Mono und liefert alle 32 ms eine Sprachwahrscheinlichkeit.
+- **Rauschunterdrückung (optional):** Wenn aktiviert, läuft DPDFNet **vor dem VAD**
+  auf dem Mono-Signal. Das VAD sieht dadurch das entrauschte Audio, und das
+  entrauschte Audio wird auch gegated und weitergegeben. Sie hat einen eigenen
+  Schalter und bleibt unabhängig vom Gate aktiv (auch bei „Disable gate“ /
+  Durchleitung). Der Denoiser fügt ca. 40 ms algorithmische Latenz hinzu;
+  Stereo-Eingang wird auf Mono gemischt, das entrauschte Mono-Signal wird auf
+  alle Ausgangskanäle gelegt.
 - **Sprachschwelle** (Standard `0.50`): Ab diesem Wert beginnt „Sprache“.
   Zum Beenden gilt eine niedrigere Schwelle (`Schwelle − 0.15`), damit kurze
   Pausen die Erkennung nicht flackern lassen.
@@ -373,15 +382,55 @@ Eingang ─► 10-ms-Blöcke ─┬─► VAD-Zweig: Resampling auf 16 kHz Mono
 - Zwischen Sprachpassagen gibt das Programm Stille aus (der Ausgangsstream
   bleibt aktiv). Die Stille zwischen Sätzen wird also entfernt; das ist der
   Zweck des Gates.
-- Das Audio wird im Gate-Bereich nicht verändert (keine Verstärkung, kein
-  Noise-Gating, keine Filterung). Nur falls nötig:
+- Bis auf die optionale Rauschunterdrückung wird das Audio im Gate-Bereich nicht
+  verändert (keine Verstärkung, kein Noise-Gating, keine Filterung). Nur falls nötig:
   - **Kanalanzahl:** Mono-Eingang wird auf beide Ausgangskanäle gelegt;
-    Stereo bleibt Stereo; bei Mono-Ausgang werden die Kanäle gemittelt.
+    Stereo bleibt Stereo; bei Mono-Ausgang werden die Kanäle gemittelt. Mit
+    aktivierter Rauschunterdrückung wird das mono-entrauschte Signal auf alle
+    Ausgangskanäle gelegt.
   - **Abtastrate:** Haben Eingang und Ausgang unterschiedliche Raten (z. B.
     Webcam 16 kHz → Kabel 48 kHz), wird der Ausgang mit `soxr` in hoher Qualität
     umgerechnet. Bei gleicher Rate wird nichts umgerechnet.
-- Alles läuft lokal und offline (nachdem das Modell einmal vorhanden ist).
+- Alles läuft lokal und offline (nachdem die Modelle einmal vorhanden sind).
   Es werden keine Audiodaten gespeichert oder übertragen.
+
+## Rauschunterdrückung (DPDFNet)
+
+Mit der Checkbox **„Noise suppression (DPDFNet, before VAD)“** lässt sich eine
+optionale Rauschunterdrückung auf Basis von **DPDFNet** (Ceva-IP) aktivieren. Das
+Modell wird in der Combobox daneben gewählt. Der Denoiser läuft **vor VAD/Gate**:
+Das Gate sieht dadurch entrauschtes Audio, und das entrauschte Signal gelangt an
+den Ausgang. Es ist ein eigener Schalter: **„Disable gate“** schaltet die
+Rauschunterdrückung nicht ab.
+
+| Auswahl | Modell-ID | Native Rate | ONNX-Größe | Hinweise |
+|---|---|---|---|---|
+| `DPDFNet-2 (48 kHz)` *(Standard)* | `dpdfnet2_48khz_hr` | 48 kHz | ~10,5 MB | Fullband, gutes Qualität/CPU-Verhältnis |
+| `DPDFNet-8 (48 kHz)` | `dpdfnet8_48khz_hr` | 48 kHz | ~14,9 MB | Fullband, höchste Qualität, mehr CPU-Last |
+| `DPDFNet Baseline (16 kHz)` | `baseline` | 16 kHz | ~8,7 MB | Schnellstes 16-kHz-Modell |
+| `DPDFNet-2 (16 kHz)` | `dpdfnet2` | 16 kHz | ~10,2 MB | Ausgewogenes 16-kHz-Modell |
+| `DPDFNet-4 (16 kHz)` | `dpdfnet4` | 16 kHz | ~11,6 MB | Höherwertiges 16-kHz-Modell |
+| `DPDFNet-8 (16 kHz)` | `dpdfnet8` | 16 kHz | ~14,5 MB | Bestes 16-kHz-Modell |
+
+- **Download:** Die Modelle sind **nicht** im Repository (siehe `.gitignore`). Beim
+  ersten Aktivieren der Rauschunterdrückung wird das gewählte Modell automatisch
+  nach `%LOCALAPPDATA%\SileroVADAudioGate\models\dpdfnet\` (Linux:
+  `~/.local/share/SileroVADAudioGate/models/dpdfnet/`) heruntergeladen und geprüft
+  (Dateigröße und SHA-256). Manueller Download:
+  `https://huggingface.co/Ceva-IP/DPDFNet/resolve/main/onnx/<Datei>.onnx`
+  (z. B. `dpdfnet2_48khz_hr.onnx`) in diesen Ordner.
+- **Abtastraten:** Die 48-kHz-HR-Modelle verarbeiten Fullband-Audio direkt. Die
+  16-kHz-Modelle rechnen den Eingang auf 16 kHz herunter und wieder hoch, dadurch
+  fehlen Frequenzen über 8 kHz im Ausgang (für Sprachchat in Ordnung, kein Fullband).
+- **Latenz:** Der Streaming-Frontend fügt ca. **40 ms** hinzu (20 ms Fenster + Hop).
+  Das kommt bei aktivierter Rauschunterdrückung zur Gate-Latenz dazu.
+- **CPU:** Auf diesem Rechner gemessen (ein Kern, 48 kHz, ein Stream): DPDFNet-2
+  48 kHz ≈ 0,15× Echtzeit (≈ 15 % eines Kerns), DPDFNet-8 48 kHz ≈ 0,38×,
+  DPDFNet-4 16 kHz ≈ 0,17×. Bei Aussetzern ein kleineres Modell wählen.
+- **Mono:** DPDFNet verarbeitet einen Kanal; Stereo-Eingang wird auf Mono gemischt
+  und das entrauschte Mono-Signal auf alle Ausgangskanäle geschrieben.
+- Modell und Variante lassen sich nur im gestoppten Zustand ändern (wie die
+  übrigen Einstellungen).
 
 ## Einstellungen
 
@@ -390,6 +439,8 @@ Eingang ─► 10-ms-Blöcke ─┬─► VAD-Zweig: Resampling auf 16 kHz Mono
 | Sprachschwelle | 0,50 | 0,01–0,99. Niedriger = empfindlicher (mehr Fehlauslöser bei Rauschen), höher = strenger. |
 | Pre-roll max. | 250 ms | 0–2000 ms. Obergrenze für den adaptiven Vorlauf-Puffer; schützt Wortanfänge. Kleiner = weniger Latenz (0 = maximale Latenzreduzierung, Wortanfänge können abgeschnitten werden). |
 | Nachlauf | 300 ms | 0–2000 ms. Hält das Gate nach der letzten Sprache offen, schützt Satzenden; verlängert nicht die Laufzeit-Latenz. |
+| Noise suppression | aus | Aktiviert die DPDFNet-Rauschunterdrückung vor VAD/Gate (unabhängig von „Disable gate“). |
+| Noise suppression model | DPDFNet-2 (48 kHz) | DPDFNet-Variante (siehe Tabelle oben); wird bei Bedarf automatisch heruntergeladen. |
 
 Die Einstellungen lassen sich nur im gestoppten Zustand ändern.
 
@@ -400,6 +451,7 @@ Anhaltswerte unter Windows 11, 48 kHz, VB-CABLE mit Standardeinstellungen:
 
 | Abschnitt | Typische Latenz | Stellschraube |
 |---|---|---|
+| DPDFNet-Rauschunterdrückung (optional) | ca. 0,04 s (20 ms Fenster + Hop) | Rauschunterdrückung abschalten, falls nicht nötig |
 | VAD-Gate inkl. adaptivem Vorlauf | ca. 0,08–0,12 s (bei Pre-roll max. 250 ms; ohne Vorlauf ca. 0,06 s) | „Pre-roll max.“ senken (z. B. 80–100 ms) |
 | WASAPI-Ströme (Eingang + Ausgang, Shared Mode) | ca. 2 × 22 ms | kaum; `latency='low'` ist hier bereits das Minimum |
 | VB-CABLE (Standard-Latency 7168 Samples) | ca. 0,10–0,15 s | im VB-CABLE Control Panel senken (bringt am meisten) |
@@ -463,6 +515,18 @@ Sample-Rate im Zielprogramm 48 kHz und der interne VB-CABLE-Sample-Rate ebenfall
 - **Kein virtuelles Kabel in der Ausgangsliste:** Das Programm funktioniert auch
   mit normalen Ausgängen (z. B. Lautsprecher). Für ein Mikrofon für andere
   Programme VB-CABLE installieren und danach „Refresh devices“ klicken.
+- **Modell der Rauschunterdrückung lässt sich nicht herunterladen:** Internetverbindung
+  prüfen oder die ONNX-Datei manuell von
+  `https://huggingface.co/Ceva-IP/DPDFNet/resolve/main/onnx/<Datei>.onnx` laden und
+  nach `%LOCALAPPDATA%\SileroVADAudioGate\models\dpdfnet\` legen (der genaue Pfad
+  steht in der Fehlermeldung).
+- **Aussetzer / hohe CPU mit Rauschunterdrückung:** `DPDFNet-2 (48 kHz)` oder
+  `DPDFNet Baseline (16 kHz)` statt `DPDFNet-8` wählen; DPDFNet-8 braucht bei
+  48 kHz etwa 2,5× so viel CPU wie DPDFNet-2.
+- **Rauschunterdrückung scheint nichts zu tun:** Sie ist unabhängig von „Disable
+  gate“; Checkbox „Noise suppression (DPDFNet, before VAD)“ und Statuszeile prüfen
+  (dort steht bei laufendem Betrieb das aktive Modell). Die 16-kHz-Modelle
+  entfernen Frequenzen über 8 kHz – für Fullband ein 48-kHz-HR-Modell verwenden.
 
 ## Dateien
 
@@ -477,6 +541,8 @@ Sample-Rate im Zielprogramm 48 kHz und der interne VB-CABLE-Sample-Rate ebenfall
 | `assets\icon.ico`, `assets\icon.png` | Programmsymbol für EXE/Fenster/Taskleiste und Tray/Linux |
 | `tools\make_icon.py` | Erzeugt die Symboldateien neu (benötigt Pillow) |
 | `models/silero_vad.onnx` | Silero-VAD-Modell (v6.3, ONNX) – **nicht im Git** (siehe `.gitignore`); vor dem Build herunterladen bzw. von der App automatisch laden lassen (siehe „Modell herunterladen“) |
+| `third_party\dpdfnet\LICENSE` | Apache-2.0-Lizenz von DPDFNet / dpdfnet (Rauschunterdrückung) |
+| `%LOCALAPPDATA%\SileroVADAudioGate\models\dpdfnet\*.onnx` | DPDFNet-Rauschunterdrückungsmodelle – **nicht im Git**; werden beim ersten Verwenden einer Variante automatisch heruntergeladen |
 | `README.md`, `README_de.md` | Englische und deutsche Dokumentation |
 | `LICENSE` | MIT-Lizenz für dieses Projekt |
 | `.gitignore` | Ignoriert u. a. virtuelle Umgebungen, Caches und Build-Ausgaben (`dist/`, `build/`) |
@@ -489,6 +555,12 @@ Sample-Rate im Zielprogramm 48 kHz und der interne VB-CABLE-Sample-Rate ebenfall
   im Git (siehe Abschnitt „Modell herunterladen (Silero VAD)“). Fehlt die Datei,
   lädt das Programm sie beim Start von dort herunter; für einen Build muss sie
   vorher unter `models/silero_vad.onnx` liegen.
+- **DPDFNet** (Rauschunterdrückung) – <https://github.com/ceva-ip/DPDFNet>,
+  Modelle auf <https://huggingface.co/Ceva-IP/DPDFNet>, **Apache-2.0** (Ceva-IP).
+  Die ONNX-Modelle sind nicht im Git; sie werden bei Bedarf heruntergeladen. Das
+  Streaming-STFT-Frontend in `vad_audio_gate.py` (`DPDFNetDenoiser`) ist an das
+  Python-Paket `dpdfnet` 0.6.0 (Apache-2.0) angelehnt; der Lizenztext liegt in
+  [`third_party/dpdfnet/LICENSE`](third_party/dpdfnet/LICENSE).
 - `sounddevice` (MIT), `numpy` (BSD-3-Clause), `onnxruntime` (MIT),
   `soxr` (LGPL-2.1-or-later), `pystray` (LGPL-3.0), `Pillow` (MIT-CMU),
   `python-xlib` (LGPL-2.1, nur Linux) – es gelten die jeweiligen Lizenzen.
@@ -502,11 +574,12 @@ Der eigene Quellcode, die Dokumentation und die Projekt-Assets (u. a.
 [`LICENSE`](LICENSE).
 
 Die verwendeten bzw. in einer mit `build_exe.bat` gebauten EXE gebündelten
-Drittkomponenten (Silero-VAD-Modell, `sounddevice`, `numpy`, `onnxruntime`,
-`soxr`, `pystray`, `Pillow`, `python-xlib`, PyInstaller-Laufzeit) unterliegen
-weiterhin ihren eigenen Lizenzen (siehe oben). Die MIT-Lizenz dieses Projekts
-ersetzt diese nicht; bei einer Weitergabe der EXE sind die Bedingungen der
-Drittkomponenten zusätzlich zu beachten.
+Drittkomponenten (Silero-VAD-Modell, DPDFNet-Modelle und angelehntes
+Streaming-Frontend, `sounddevice`, `numpy`, `onnxruntime`, `soxr`, `pystray`,
+`Pillow`, `python-xlib`, PyInstaller-Laufzeit) unterliegen weiterhin ihren
+eigenen Lizenzen (siehe oben). Die MIT-Lizenz dieses Projekts ersetzt diese
+nicht; bei einer Weitergabe der EXE sind die Bedingungen der Drittkomponenten
+zusätzlich zu beachten.
 
 ## Rechtlicher Hinweis
 

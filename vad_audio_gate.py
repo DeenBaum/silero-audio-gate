@@ -15,6 +15,7 @@ VB-CABLE "CABLE Input"). Other programs can then use the recording side
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -110,6 +111,58 @@ DEFAULT_PRE_ROLL_MS = 250
 DEFAULT_HANGOVER_MS = 300
 DEFAULT_NEG_OFFSET = 0.15
 
+# Noise suppression models (DPDFNet, Ceva-IP, Apache-2.0).
+# The models are not bundled with the program; they are downloaded on demand.
+DPDFNET_MODEL_URL = "https://huggingface.co/Ceva-IP/DPDFNet/resolve/main/onnx/{filename}"
+DPDFNET_MODEL_DIR = APP_DATA_DIR / "models" / "dpdfnet"
+DPDFNET_DEFAULT_MODEL = "dpdfnet2_48khz_hr"
+DPDFNET_MODEL_ORDER = (
+    "dpdfnet2_48khz_hr",
+    "dpdfnet8_48khz_hr",
+    "baseline",
+    "dpdfnet2",
+    "dpdfnet4",
+    "dpdfnet8",
+)
+DPDFNET_MODELS: Dict[str, Dict[str, Any]] = {
+    "dpdfnet2_48khz_hr": {
+        "label": "DPDFNet-2 (48 kHz)",
+        "file": "dpdfnet2_48khz_hr.onnx",
+        "size": 10493337,
+        "sha256": "7F0575A5CEC0BA4FFD8F8BD657E06D007E4CCDD955D76FAAB922B9D3291DC14B",
+    },
+    "dpdfnet8_48khz_hr": {
+        "label": "DPDFNet-8 (48 kHz)",
+        "file": "dpdfnet8_48khz_hr.onnx",
+        "size": 14857107,
+        "sha256": "7B3AFBB260A08FE9AF3D16E3BDA992971BE1E7E951D1DEE7C2D235F5C43F5631",
+    },
+    "baseline": {
+        "label": "DPDFNet Baseline (16 kHz)",
+        "file": "baseline.onnx",
+        "size": 8722707,
+        "sha256": "371D26182AFF0E1E0D31354E24C81F79CD57458F5A7DD003FC10A7EBF64255E0",
+    },
+    "dpdfnet2": {
+        "label": "DPDFNet-2 (16 kHz)",
+        "file": "dpdfnet2.onnx",
+        "size": 10178747,
+        "sha256": "4F0EE28935B4A32ABECC717D745416976565834D839601ACF43031094B4DC94C",
+    },
+    "dpdfnet4": {
+        "label": "DPDFNet-4 (16 kHz)",
+        "file": "dpdfnet4.onnx",
+        "size": 11633337,
+        "sha256": "42A386D3601922F474C4309927E1F471CCE422E9BD8E3FD3967BB943BAC36C01",
+    },
+    "dpdfnet8": {
+        "label": "DPDFNet-8 (16 kHz)",
+        "file": "dpdfnet8.onnx",
+        "size": 14542517,
+        "sha256": "899D4F23F3FF86EDBFFA8C537E4BCBDC49DA1B4E84E0EF390611E0604A3B26CB",
+    },
+}
+
 # Gespeicherte Einstellungen (config.json im Benutzer-Datenordner).
 DEFAULT_CONFIG: Dict[str, Any] = {
     "version": 1,
@@ -119,6 +172,8 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "pre_roll_ms": DEFAULT_PRE_ROLL_MS,
     "hangover_ms": DEFAULT_HANGOVER_MS,
     "gate_disabled": False,
+    "denoise_enabled": False,
+    "denoise_model": DPDFNET_DEFAULT_MODEL,
 }
 
 AUTOSTART_WIN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
@@ -222,6 +277,185 @@ class SileroVAD:
 
 
 # ---------------------------------------------------------------------------
+# Noise suppression (DPDFNet)
+# ---------------------------------------------------------------------------
+
+def dpdfnet_model_candidates(model_id: str) -> List[Path]:
+    """Possible locations of a DPDFNet ONNX model (user data folder, project folder)."""
+    info = DPDFNET_MODELS[model_id]
+    return [DPDFNET_MODEL_DIR / info["file"], APP_DIR / "models" / "dpdfnet" / info["file"]]
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for block in iter(lambda: fh.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest().upper()
+
+
+def ensure_dpdfnet_model(model_id: str, status_cb: Optional[Any] = None) -> Path:
+    """Returns the path of a DPDFNet model, downloading it on demand.
+
+    The model files (Apache-2.0, Ceva-IP/DPDFNet) are not part of the repository;
+    they are stored in %LOCALAPPDATA%\\SileroVADAudioGate\\models\\dpdfnet\\.
+    """
+    if model_id not in DPDFNET_MODELS:
+        raise ValueError(f"Unknown DPDFNet model: {model_id}")
+    info = DPDFNET_MODELS[model_id]
+    expected_size = int(info["size"])
+    expected_hash = str(info["sha256"]).upper()
+    for candidate in dpdfnet_model_candidates(model_id):
+        try:
+            if candidate.is_file() and candidate.stat().st_size == expected_size:
+                return candidate
+        except OSError:
+            continue
+
+    target = DPDFNET_MODEL_DIR / info["file"]
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_suffix(target.suffix + ".download")
+    url = DPDFNET_MODEL_URL.format(filename=info["file"])
+    if status_cb is not None:
+        try:
+            status_cb(f"Downloading noise suppression model {info['label']} ...")
+        except Exception:
+            pass
+    last_error: Optional[Exception] = None
+    for attempt in range(1, 4):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": f"{APP_NAME}/1.0"})
+            with urllib.request.urlopen(req, timeout=180) as response, open(tmp, "wb") as fh:
+                shutil.copyfileobj(response, fh)
+            size = tmp.stat().st_size
+            if size != expected_size:
+                raise RuntimeError(f"Unexpected file size ({size} instead of {expected_size} bytes).")
+            if _sha256_file(tmp) != expected_hash:
+                raise RuntimeError("Checksum mismatch (SHA-256).")
+            tmp.replace(target)
+            return target
+        except Exception as exc:  # noqa: BLE001 - retry a few times
+            last_error = exc
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            if attempt < 3:
+                time.sleep(1.5)
+    raise RuntimeError(
+        f"The noise suppression model {info['label']} could not be downloaded.\n"
+        f"URL: {url}\nExpected file: {target}\n"
+        "Please download the file manually and place it at that path.\n\n"
+        f"Last error: {last_error}"
+    )
+
+
+def _vorbis_window(window_len: int) -> np.ndarray:
+    half = window_len / 2.0
+    indices = np.arange(window_len, dtype=np.float64)
+    s = np.sin(0.5 * np.pi * (indices + 0.5) / half)
+    return np.sin(0.5 * np.pi * s * s).astype(np.float32)
+
+
+class DPDFNetDenoiser:
+    """Streaming wrapper for DPDFNet speech enhancement ONNX models.
+
+    The streaming STFT frontend (causal analysis/synthesis with a Vorbis window,
+    50 % overlap) is adapted from the dpdfnet Python package 0.6.0
+    (https://github.com/ceva-ip/DPDFNet, Apache-2.0; see third_party/dpdfnet/LICENSE).
+    The ONNX model keeps its own state (RNN/conv caches, normalisation), which is
+    carried over between calls. Input and output are mono float32 at the model's
+    native sample rate (8/16/48 kHz, read from the ONNX metadata).
+    """
+
+    def __init__(self, model_path: Path):
+        opts = ort.SessionOptions()
+        opts.inter_op_num_threads = 1
+        opts.intra_op_num_threads = 1
+        opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        opts.log_severity_level = 3
+        self._session = ort.InferenceSession(
+            str(model_path), sess_options=opts, providers=["CPUExecutionProvider"]
+        )
+        meta = self._session.get_modelmeta().custom_metadata_map
+        try:
+            self.sample_rate = int(meta["sample_rate"])
+            self.win_len = int(meta["window_length"])
+            self.hop = int(meta["hop_length"])
+            state_size = int(meta["state_size"])
+            erb_size = int(meta["erb_norm_state_size"])
+            spec_size = int(meta["spec_norm_state_size"])
+            erb_init = np.array(
+                [float(x) for x in meta["erb_norm_init"].split(",")], dtype=np.float32
+            )
+            spec_init = np.array(
+                [float(x) for x in meta["spec_norm_init"].split(",")], dtype=np.float32
+            )
+        except (KeyError, ValueError) as exc:
+            raise RuntimeError(
+                f"Unsupported DPDFNet ONNX model (missing metadata: {exc})"
+            ) from exc
+        if self.sample_rate <= 0 or self.win_len <= 0 or self.hop <= 0 or self.hop > self.win_len:
+            raise RuntimeError("Invalid DPDFNet model metadata.")
+        init_state = np.zeros(state_size, dtype=np.float32)
+        init_state[:erb_size] = erb_init[:erb_size]
+        init_state[erb_size : erb_size + spec_size] = spec_init[:spec_size]
+        self._init_state = init_state
+        self._window = _vorbis_window(self.win_len)
+        inputs = self._session.get_inputs()
+        outputs = self._session.get_outputs()
+        if len(inputs) < 2 or len(outputs) < 2:
+            raise RuntimeError("Unexpected DPDFNet ONNX signature (expected spec + state).")
+        self._in_spec = inputs[0].name
+        self._in_state = inputs[1].name
+        self._out_spec = outputs[0].name
+        self._out_state = outputs[1].name
+        self.reset()
+
+    def reset(self) -> None:
+        self._state = self._init_state.copy()
+        self._in_buf = np.zeros(0, dtype=np.float32)
+        self._out_buf = np.zeros(self.win_len, dtype=np.float32)
+
+    def process(self, chunk: np.ndarray) -> np.ndarray:
+        """Processes mono float32 samples at the model rate; returns enhanced samples.
+
+        The output can be shorter than the input (one model window is buffered;
+        the algorithmic delay is roughly window + hop, i.e. about 40 ms).
+        """
+        chunk = np.asarray(chunk, dtype=np.float32).reshape(-1)
+        if chunk.size == 0:
+            return np.zeros(0, dtype=np.float32)
+        if len(self._in_buf):
+            self._in_buf = np.concatenate([self._in_buf, chunk])
+        else:
+            self._in_buf = chunk
+        outputs: List[np.ndarray] = []
+        while len(self._in_buf) >= self.win_len:
+            windowed = self._in_buf[: self.win_len] * self._window
+            spec = np.fft.rfft(windowed, n=self.win_len)
+            spec_t = np.stack([spec.real, spec.imag], axis=-1).astype(np.float32)[
+                None, None, :, :
+            ]
+            spec_e, state = self._session.run(
+                [self._out_spec, self._out_state],
+                {self._in_spec: spec_t, self._in_state: self._state},
+            )
+            self._state = np.ascontiguousarray(state, dtype=np.float32)
+            ri = np.asarray(spec_e, dtype=np.float32)[0, 0]
+            frame = np.fft.irfft(ri[:, 0] + 1j * ri[:, 1], n=self.win_len) * self._window
+            self._out_buf += frame.astype(np.float32)
+            outputs.append(self._out_buf[: self.hop].copy())
+            remaining = self.win_len - self.hop
+            self._out_buf[:remaining] = self._out_buf[self.hop :]
+            self._out_buf[remaining:] = 0.0
+            self._in_buf = self._in_buf[self.hop :]
+        if not outputs:
+            return np.zeros(0, dtype=np.float32)
+        return np.concatenate(outputs).astype(np.float32)
+
+
+# ---------------------------------------------------------------------------
 # Einstellungen und Autostart
 # ---------------------------------------------------------------------------
 
@@ -260,6 +494,10 @@ def load_config() -> Dict[str, Any]:
         if isinstance(value, str):
             config[key] = value
     config["gate_disabled"] = bool(raw.get("gate_disabled", False))
+    config["denoise_enabled"] = bool(raw.get("denoise_enabled", False))
+    model = raw.get("denoise_model")
+    if isinstance(model, str) and model in DPDFNET_MODELS:
+        config["denoise_model"] = model
     return config
 
 
@@ -450,13 +688,17 @@ def choose_sample_rate(
 # ---------------------------------------------------------------------------
 
 class AudioGate:
-    """Real-time gate: input -> (Silero VAD) -> output, only during speech.
+    """Real-time gate: input -> (optional DPDFNet denoiser) -> (Silero VAD) -> output.
 
         The signal path is split into small blocks (10 ms):
 
         * The input callback copies the blocks into a queue.
-        * A worker thread runs the VAD (resampled to 16 kHz mono) and decides
-          with hysteresis + hangover whether speech is active.
+        * A worker thread optionally runs the DPDFNet noise suppression on the
+          mono signal (before the VAD, at the model's native sample rate) and
+          resamples the result back to the input rate.
+        * The VAD (resampled to 16 kHz mono) decides with hysteresis + hangover
+          whether speech is active. Noise suppression stays active independently
+          of the gate (also in bypass mode).
         * When speech is active, blocks are forwarded to the output. When the gate
           opens, only as much pre-roll buffer is output as has elapsed since the
           first weak speech hint (candidate threshold), limited by the configured
@@ -486,6 +728,8 @@ class AudioGate:
         pre_roll_ms: int = DEFAULT_PRE_ROLL_MS,
         hangover_ms: int = DEFAULT_HANGOVER_MS,
         gate_enabled: bool = True,
+        denoise_model_path: Optional[Path] = None,
+        denoise_model_name: Optional[str] = None,
         neg_threshold: Optional[float] = None,
         out_queue_blocks: int = 300,
         in_queue_blocks: int = 100,
@@ -515,6 +759,10 @@ class AudioGate:
         self._max_in_blocks = max(4, int(in_queue_blocks))
 
         self.vad = SileroVAD(model_path)
+        self.denoise_model_name = denoise_model_name
+        self.denoiser: Optional[DPDFNetDenoiser] = None
+        if denoise_model_path is not None:
+            self.denoiser = DPDFNetDenoiser(Path(denoise_model_path))
 
         self._lock = threading.Lock()
         self._error: Optional[str] = None
@@ -550,6 +798,21 @@ class AudioGate:
                 self.sr_in, VAD_SR, 1, dtype="float32", quality="HQ"
             )
         self._vad_buf = np.zeros(0, dtype=np.float32)
+
+        # Optional noise suppression (before the VAD): resampling between the
+        # input sample rate and the model's native sample rate.
+        self._den_in_resampler: Optional[soxr.ResampleStream] = None
+        self._den_out_resampler: Optional[soxr.ResampleStream] = None
+        self._den_out_buf = np.zeros(0, dtype=np.float32)
+        if self.denoiser is not None:
+            self.denoiser.reset()
+            if self.sr_in != self.denoiser.sample_rate:
+                self._den_in_resampler = soxr.ResampleStream(
+                    self.sr_in, self.denoiser.sample_rate, 1, dtype="float32", quality="HQ"
+                )
+                self._den_out_resampler = soxr.ResampleStream(
+                    self.denoiser.sample_rate, self.sr_in, 1, dtype="float32", quality="HQ"
+                )
 
         self._out_resampler: Optional[soxr.ResampleStream] = None
         if self.sr_in != self.sr_out:
@@ -807,10 +1070,44 @@ class AudioGate:
         else:
             self._rms = 0.0
 
+        if self.denoiser is not None:
+            self._handle_denoised_input(mono)
+        else:
+            self._process_gate_block(self._map_channels(block), mono)
+
+    def _handle_denoised_input(self, mono: np.ndarray) -> None:
+        """Runs DPDFNet on the mono input and feeds denoised 10 ms blocks to the gate."""
+        x = mono
+        if self._den_in_resampler is not None:
+            x = self._den_in_resampler.resample_chunk(mono, last=False)
+            if x.ndim > 1:
+                x = x[:, 0]
+        y = self.denoiser.process(x)  # type: ignore[union-attr]
+        if len(y):
+            y = np.asarray(y, dtype=np.float32)
+            if self._den_out_resampler is not None:
+                y = self._den_out_resampler.resample_chunk(y, last=False)
+                if y.ndim > 1:
+                    y = y[:, 0]
+            if len(y):
+                if len(self._den_out_buf):
+                    self._den_out_buf = np.concatenate([self._den_out_buf, y])
+                else:
+                    self._den_out_buf = np.array(y, dtype=np.float32, copy=True)
+        while len(self._den_out_buf) >= self.in_blocksize:
+            denoised = np.ascontiguousarray(
+                self._den_out_buf[: self.in_blocksize], dtype=np.float32
+            )
+            self._den_out_buf = self._den_out_buf[self.in_blocksize :]
+            out_block = np.repeat(denoised[:, None], self.out_ch, axis=1)
+            self._process_gate_block(out_block, denoised)
+
+    def _process_gate_block(self, out_block: np.ndarray, vad_mono: np.ndarray) -> None:
+        """Runs the VAD on *vad_mono* and forwards *out_block* (output channels) to the gate logic."""
         # 1) VAD-Teil auf 16 kHz Mono herunterrechnen und in 512er-Fenstern auswerten.
-        vad_samples = mono
+        vad_samples = vad_mono
         if self._vad_resampler is not None:
-            vad_samples = self._vad_resampler.resample_chunk(mono, last=False)
+            vad_samples = self._vad_resampler.resample_chunk(vad_mono, last=False)
             if vad_samples.ndim > 1:
                 vad_samples = vad_samples[:, 0]
         if len(vad_samples):
@@ -825,7 +1122,6 @@ class AudioGate:
                 self._update_speech_state(self.vad.probability(frame))
 
         # 2) Gate: weitergeben, sobald Sprache aktiv ist; sonst Vorlauf-Historie fuellen.
-        out_block = self._map_channels(block)
         if not self._gate_enabled:
             # Gate deaktiviert: Bypass, Eingang immer durchleiten (ohne Vorlauf/Nachlauf).
             self._gate_open = True
@@ -978,7 +1274,28 @@ class AudioGateApp:
             "pre_roll_ms": parse_int(self.pre_roll_var.get(), DEFAULT_PRE_ROLL_MS),
             "hangover_ms": parse_int(self.hangover_var.get(), DEFAULT_HANGOVER_MS),
             "gate_disabled": bool(self.gate_disabled),
+            "denoise_enabled": bool(self.denoise_var.get()),
+            "denoise_model": self._selected_denoise_model(),
         }
+
+    def _selected_denoise_model(self) -> str:
+        idx = self.denoise_model_combo.current()
+        if 0 <= idx < len(DPDFNET_MODEL_ORDER):
+            return DPDFNET_MODEL_ORDER[idx]
+        return DPDFNET_DEFAULT_MODEL
+
+    def _on_denoise_changed(self, *_args: Any) -> None:
+        self._save_config()
+        if self._closing or self.gate is not None:
+            return
+        if self.denoise_var.get():
+            model_id = self._selected_denoise_model()
+            self.status_var.set(
+                f"Noise suppression enabled: {DPDFNET_MODELS[model_id]['label']} "
+                "(the model is downloaded automatically on first start if needed)."
+            )
+        else:
+            self.status_var.set("Noise suppression disabled.")
 
     def _save_config(self) -> None:
         if self._closing:
@@ -1392,6 +1709,34 @@ class AudioGateApp:
             command=self._on_autostart_toggled,
         )
         self.autostart_check.grid(row=1, column=0, columnspan=6, sticky="w", pady=(8, 0))
+
+        self.denoise_var = tk.BooleanVar(value=bool(self.config.get("denoise_enabled", False)))
+        self.denoise_check = ttk.Checkbutton(
+            settings,
+            text="Noise suppression (DPDFNet, before VAD)",
+            variable=self.denoise_var,
+            command=self._on_denoise_changed,
+        )
+        self.denoise_check.grid(row=2, column=0, columnspan=2, sticky="w", pady=(8, 0))
+        self.setting_widgets.append(self.denoise_check)
+        self.denoise_model_combo = ttk.Combobox(
+            settings,
+            state="readonly",
+            width=26,
+            values=[DPDFNET_MODELS[m]["label"] for m in DPDFNET_MODEL_ORDER],
+        )
+        configured_model = str(self.config.get("denoise_model", DPDFNET_DEFAULT_MODEL))
+        if configured_model not in DPDFNET_MODELS:
+            configured_model = DPDFNET_DEFAULT_MODEL
+        self.denoise_model_combo.current(DPDFNET_MODEL_ORDER.index(configured_model))
+        self.denoise_model_combo.grid(row=2, column=2, columnspan=2, sticky="w", pady=(8, 0))
+        self.denoise_model_combo.bind("<<ComboboxSelected>>", lambda _e: self._on_denoise_changed())
+        ttk.Label(
+            settings,
+            text="(model is downloaded on first start)",
+            foreground="#555555",
+        ).grid(row=2, column=4, columnspan=2, sticky="w", pady=(8, 0))
+
         for var in (self.threshold_var, self.pre_roll_var, self.hangover_var):
             var.trace_add("write", self._on_setting_changed)
 
@@ -1594,6 +1939,7 @@ class AudioGateApp:
             self.refresh_btn.configure(state="disabled")
             for widget in self.setting_widgets:
                 widget.configure(state="disabled")
+            self.denoise_model_combo.configure(state="disabled")
             self.start_btn.configure(text="Stop")
         else:
             self.in_combo.configure(state="readonly")
@@ -1601,6 +1947,7 @@ class AudioGateApp:
             self.refresh_btn.configure(state="normal")
             for widget in self.setting_widgets:
                 widget.configure(state="normal")
+            self.denoise_model_combo.configure(state="readonly")
             self.start_btn.configure(text="Start")
 
     def _toggle(self) -> None:
@@ -1702,6 +2049,24 @@ class AudioGateApp:
             self._report_problem("Sample rate not supported", str(exc), silent)
             return False
 
+        denoise_path: Optional[Path] = None
+        denoise_name: Optional[str] = None
+        if self.denoise_var.get():
+            denoise_name = self._selected_denoise_model()
+
+            def _status(message: str) -> None:
+                self.status_var.set(message)
+                try:
+                    self.root.update_idletasks()
+                except Exception:
+                    pass
+
+            try:
+                denoise_path = ensure_dpdfnet_model(denoise_name, status_cb=_status)
+            except Exception as exc:  # noqa: BLE001
+                self._report_problem("Noise suppression model", str(exc), silent)
+                return False
+
         gate: Optional[AudioGate] = None
         try:
             self.status_var.set("Starting audio processing ...")
@@ -1718,6 +2083,8 @@ class AudioGateApp:
                 pre_roll_ms=pre_roll_ms,
                 hangover_ms=hangover_ms,
                 gate_enabled=not self.gate_disabled,
+                denoise_model_path=denoise_path,
+                denoise_model_name=denoise_name,
             )
             gate.start()
         except Exception as exc:  # noqa: BLE001
@@ -1743,6 +2110,8 @@ class AudioGateApp:
             route = f"{sr_in} Hz, {in_ch} → {out_ch} channels"
         else:
             route = f"{sr_in} Hz, {in_ch} channels → {sr_out} Hz, {out_ch} channels (resampling)"
+        if denoise_name is not None:
+            route += f", noise suppression: {DPDFNET_MODELS[denoise_name]['label']}"
         self.status_var.set(f"Running: {in_dev['name']}  →  {out_dev['name']}  ({route})")
         self._save_config()
         return True
@@ -1940,6 +2309,31 @@ def run_selftest(report_path: Optional[str] = None) -> int:
         log(f"config_path={CONFIG_PATH}")
         log(f"autostart_enabled={is_autostart_enabled()} autostart_command={autostart_command()!r}")
 
+        present_models = [
+            m for m in DPDFNET_MODEL_ORDER
+            if any(c.is_file() for c in dpdfnet_model_candidates(m))
+        ]
+        log(f"dpdfnet_models_present={present_models}")
+        if present_models:
+            smoke_id = present_models[0]
+            smoke_path = next(c for c in dpdfnet_model_candidates(smoke_id) if c.is_file())
+            try:
+                den = DPDFNetDenoiser(smoke_path)
+                t0 = time.perf_counter()
+                out_len = 0
+                chunk = np.zeros(den.win_len, dtype=np.float32)
+                for _ in range(4):
+                    out_len += len(den.process(chunk))
+                log(
+                    f"dpdfnet_smoke={smoke_id} sr={den.sample_rate} win={den.win_len} hop={den.hop} "
+                    f"out_samples={out_len} elapsed_ms={(time.perf_counter() - t0) * 1000:.1f}"
+                )
+                if out_len <= 0:
+                    ok = False
+            except Exception as exc:  # noqa: BLE001
+                ok = False
+                log(f"dpdfnet_smoke_error={type(exc).__name__}: {exc}")
+
         gate = AudioGate(
             model_path, input_device=0, output_device=1, in_ch=1, out_ch=2,
             sr_in=48000, sr_out=48000, threshold=0.5, pre_roll_ms=100,
@@ -2050,6 +2444,11 @@ def run_gui_selftest(report_path: Optional[str] = None) -> int:
         if not tray_ok:
             ok = False
 
+        log(
+            f"denoise_enabled={app.denoise_var.get()} "
+            f"denoise_model={app._selected_denoise_model()} "
+            f"denoise_combo_state={app.denoise_model_combo.cget('state')}"
+        )
         log(f"window_state_initial={root.state()}")
         root.iconify()
         minimized = pump(root, lambda: root.state() == "withdrawn", timeout=2.0)
