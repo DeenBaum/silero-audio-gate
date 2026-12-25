@@ -1,0 +1,2 @@
+[env]
+PKG_CONFIG = { value = "/home/lars/.local/bin/pkg-config", relative = false }

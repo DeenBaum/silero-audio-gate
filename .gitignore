@@ -39,3 +39,6 @@ desktop.ini
 .vscode/
 *.swp
 *~
+
+# Rust build output
+target/
