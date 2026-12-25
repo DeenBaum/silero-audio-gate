@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use crate::config::{BLOCK_MS, DEFAULT_NEG_OFFSET, VAD_FRAME_MS, VAD_WINDOW};
+use crate::config::{BLOCK_MS, DEFAULT_NEG_OFFSET, VAD_FRAME_MS, VAD_SR, VAD_WINDOW};
 use crate::denoise::DpdfNetDenoiser;
 use crate::resample::StreamResampler;
 use crate::vad::SileroVad;
@@ -15,8 +15,6 @@ pub struct SharedStatus {
     speech_active: AtomicBool,
     gate_open: AtomicBool,
     gate_enabled: AtomicBool,
-    running: AtomicBool,
-    last_flush_blocks: AtomicU32,
     in_dropped: AtomicU64,
     in_overflows: AtomicU64,
     out_status: AtomicU64,
@@ -31,8 +29,6 @@ impl SharedStatus {
             speech_active: AtomicBool::new(false),
             gate_open: AtomicBool::new(false),
             gate_enabled: AtomicBool::new(true),
-            running: AtomicBool::new(false),
-            last_flush_blocks: AtomicU32::new(0),
             in_dropped: AtomicU64::new(0),
             in_overflows: AtomicU64::new(0),
             out_status: AtomicU64::new(0),
@@ -70,18 +66,6 @@ impl SharedStatus {
     pub fn set_gate_enabled(&self, value: bool) {
         self.gate_enabled.store(value, Ordering::Relaxed);
     }
-    pub fn running(&self) -> bool {
-        self.running.load(Ordering::Relaxed)
-    }
-    pub fn set_running(&self, value: bool) {
-        self.running.store(value, Ordering::Relaxed);
-    }
-    pub fn last_flush_blocks(&self) -> u32 {
-        self.last_flush_blocks.load(Ordering::Relaxed)
-    }
-    pub fn set_last_flush_blocks(&self, value: u32) {
-        self.last_flush_blocks.store(value, Ordering::Relaxed);
-    }
     pub fn inc_in_dropped(&self) {
         self.in_dropped.fetch_add(1, Ordering::Relaxed);
     }
@@ -93,9 +77,6 @@ impl SharedStatus {
     }
     pub fn take_error(&self) -> Option<String> {
         self.error.lock().ok().and_then(|mut guard| guard.take())
-    }
-    pub fn error(&self) -> Option<String> {
-        self.error.lock().ok().and_then(|guard| guard.clone())
     }
     pub fn set_error(&self, message: impl Into<String>) {
         if let Ok(mut guard) = self.error.lock()
@@ -125,7 +106,6 @@ pub struct GateLogic {
     pub silence_ms: f32,
     pub candidate_frames: u32,
     pub pending_flush_blocks: u32,
-    pub last_flush_blocks: u32,
 }
 
 impl GateLogic {
@@ -144,17 +124,7 @@ impl GateLogic {
             silence_ms: 0.0,
             candidate_frames: 0,
             pending_flush_blocks: 0,
-            last_flush_blocks: 0,
         }
-    }
-
-    pub fn reset_runtime(&mut self) {
-        self.speech_active = false;
-        self.gate_open = false;
-        self.silence_ms = 0.0;
-        self.candidate_frames = 0;
-        self.pending_flush_blocks = 0;
-        self.last_flush_blocks = 0;
     }
 
     pub fn update(&mut self, prob: f32) {
@@ -183,6 +153,43 @@ impl GateLogic {
             self.silence_ms = 0.0;
         }
     }
+}
+
+fn resampler_if_needed(
+    in_rate: u32,
+    out_rate: u32,
+    channels: usize,
+    chunk_in: usize,
+) -> Result<Option<StreamResampler>, String> {
+    if in_rate == out_rate {
+        Ok(None)
+    } else {
+        Ok(Some(StreamResampler::new(
+            in_rate, out_rate, channels, chunk_in,
+        )?))
+    }
+}
+
+fn process_optional_mono(
+    resampler: &mut Option<StreamResampler>,
+    input: &[f32],
+) -> Result<Vec<f32>, String> {
+    match resampler {
+        Some(resampler) => resampler.process_mono(input),
+        None => Ok(input.to_vec()),
+    }
+}
+
+fn downmix_to_mono(block: &[f32], frames: usize, channels: usize) -> Vec<f32> {
+    let mut mono = vec![0.0f32; frames];
+    for (frame, sample) in mono.iter_mut().enumerate() {
+        let mut sum = 0.0f32;
+        for ch in 0..channels {
+            sum += block[frame * channels + ch];
+        }
+        *sample = sum / channels as f32;
+    }
+    mono
 }
 
 pub struct ProcessorConfig {
@@ -227,52 +234,26 @@ impl GateProcessor {
         out_queue: Arc<ArrayQueue<Vec<f32>>>,
     ) -> Result<Self, String> {
         let vad = SileroVad::new(&config.model_path)?;
-        let denoiser = match config.denoise_model_path {
-            Some(ref path) => Some(DpdfNetDenoiser::new(path)?),
-            None => None,
+        let denoiser = config
+            .denoise_model_path
+            .as_ref()
+            .map(|path| DpdfNetDenoiser::new(path))
+            .transpose()?;
+        let vad_resampler =
+            resampler_if_needed(config.sr_in, VAD_SR, 1, config.in_blocksize)?;
+        let (den_in_resampler, den_out_resampler) = match denoiser.as_ref() {
+            Some(den) => (
+                resampler_if_needed(config.sr_in, den.sample_rate as u32, 1, config.in_blocksize)?,
+                resampler_if_needed(den.sample_rate as u32, config.sr_in, 1, den.hop)?,
+            ),
+            None => (None, None),
         };
-        let vad_resampler = if config.sr_in != crate::config::VAD_SR {
-            Some(StreamResampler::new(
-                config.sr_in,
-                crate::config::VAD_SR,
-                1,
-                config.in_blocksize,
-            )?)
-        } else {
-            None
-        };
-        let (den_in_resampler, den_out_resampler) = if let Some(ref den) = denoiser {
-            if config.sr_in as usize != den.sample_rate {
-                (
-                    Some(StreamResampler::new(
-                        config.sr_in,
-                        den.sample_rate as u32,
-                        1,
-                        config.in_blocksize,
-                    )?),
-                    Some(StreamResampler::new(
-                        den.sample_rate as u32,
-                        config.sr_in,
-                        1,
-                        den.hop,
-                    )?),
-                )
-            } else {
-                (None, None)
-            }
-        } else {
-            (None, None)
-        };
-        let out_resampler = if config.sr_in != config.sr_out {
-            Some(StreamResampler::new(
-                config.sr_in,
-                config.sr_out,
-                config.out_ch,
-                config.in_blocksize,
-            )?)
-        } else {
-            None
-        };
+        let out_resampler = resampler_if_needed(
+            config.sr_in,
+            config.sr_out,
+            config.out_ch,
+            config.in_blocksize,
+        )?;
         let pre_roll_blocks = (config.pre_roll_ms as f32 / BLOCK_MS).round().max(0.0) as usize;
         let logic = GateLogic::new(config.threshold, None, config.hangover_ms);
         Ok(Self {
@@ -305,14 +286,7 @@ impl GateProcessor {
                 block.len()
             ));
         }
-        let mut mono = vec![0.0f32; self.in_blocksize];
-        for frame in 0..self.in_blocksize {
-            let mut sum = 0.0f32;
-            for ch in 0..self.in_ch {
-                sum += block[frame * self.in_ch + ch];
-            }
-            mono[frame] = sum / self.in_ch as f32;
-        }
+        let mono = downmix_to_mono(block, self.in_blocksize, self.in_ch);
         let rms = if mono.is_empty() {
             0.0
         } else {
@@ -336,20 +310,13 @@ impl GateProcessor {
         }
         let mut out = Vec::with_capacity(self.in_blocksize * self.out_ch);
         if self.in_ch == 1 {
-            for frame in 0..self.in_blocksize {
-                let sample = block[frame];
+            for &sample in &block[..self.in_blocksize] {
                 for _ in 0..self.out_ch {
                     out.push(sample);
                 }
             }
         } else if self.out_ch == 1 {
-            for frame in 0..self.in_blocksize {
-                let mut sum = 0.0f32;
-                for ch in 0..self.in_ch {
-                    sum += block[frame * self.in_ch + ch];
-                }
-                out.push(sum / self.in_ch as f32);
-            }
+            out.extend_from_slice(&downmix_to_mono(block, self.in_blocksize, self.in_ch));
         } else if self.in_ch > self.out_ch {
             for frame in 0..self.in_blocksize {
                 for ch in 0..self.out_ch {
@@ -372,26 +339,16 @@ impl GateProcessor {
     }
 
     fn handle_denoised_input(&mut self, mono: &[f32]) -> Result<(), String> {
-        let mut x = if let Some(resampler) = self.den_in_resampler.as_mut() {
-            resampler.process_mono(mono)?
-        } else {
-            mono.to_vec()
-        };
+        let x = process_optional_mono(&mut self.den_in_resampler, mono)?;
         if x.is_empty() {
             return Ok(());
         }
-        let y = match self.denoiser.as_mut() {
-            Some(den) => den.process(&x)?,
-            None => return Ok(()),
+        let Some(den) = self.denoiser.as_mut() else {
+            return Ok(());
         };
-        x.clear();
-        let _ = x;
+        let y = den.process(&x)?;
         if !y.is_empty() {
-            let y = if let Some(resampler) = self.den_out_resampler.as_mut() {
-                resampler.process_mono(&y)?
-            } else {
-                y
-            };
+            let y = process_optional_mono(&mut self.den_out_resampler, &y)?;
             self.den_out_buf.extend_from_slice(&y);
         }
         let block_samples = self.in_blocksize;
@@ -409,11 +366,7 @@ impl GateProcessor {
     }
 
     fn process_gate_block(&mut self, out_block: &[f32], vad_mono: &[f32]) -> Result<(), String> {
-        let mut vad_samples = if let Some(resampler) = self.vad_resampler.as_mut() {
-            resampler.process_mono(vad_mono)?
-        } else {
-            vad_mono.to_vec()
-        };
+        let mut vad_samples = process_optional_mono(&mut self.vad_resampler, vad_mono)?;
         if !vad_samples.is_empty() {
             self.vad_buf.append(&mut vad_samples);
             while self.vad_buf.len() >= VAD_WINDOW {
@@ -444,7 +397,6 @@ impl GateProcessor {
                         self.push_gated(&old_block)?;
                     }
                 }
-                self.logic.last_flush_blocks = flush_count as u32;
                 self.history.clear();
                 self.logic.pending_flush_blocks = 0;
             }
@@ -464,8 +416,6 @@ impl GateProcessor {
 
         self.status.set_speech_active(self.logic.speech_active);
         self.status.set_gate_open(self.logic.gate_open);
-        self.status
-            .set_last_flush_blocks(self.logic.last_flush_blocks);
         Ok(())
     }
 

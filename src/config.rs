@@ -49,25 +49,23 @@ impl Default for Settings {
     }
 }
 
-fn coerce_float(value: Option<&Value>, default: f32, low: f32, high: f32) -> f32 {
-    let number = match value {
+fn coerce_number(value: Option<&Value>) -> Option<f64> {
+    match value {
         Some(Value::Number(n)) => n.as_f64(),
         Some(Value::String(s)) => s.trim().replace(',', ".").parse::<f64>().ok(),
         _ => None,
-    };
-    match number {
+    }
+}
+
+fn coerce_float(value: Option<&Value>, default: f32, low: f32, high: f32) -> f32 {
+    match coerce_number(value) {
         Some(n) if n.is_finite() => n.clamp(low as f64, high as f64) as f32,
         _ => default,
     }
 }
 
 fn coerce_int(value: Option<&Value>, default: u32, low: u32, high: u32) -> u32 {
-    let number = match value {
-        Some(Value::Number(n)) => n.as_f64(),
-        Some(Value::String(s)) => s.trim().replace(',', ".").parse::<f64>().ok(),
-        _ => None,
-    };
-    match number {
+    match coerce_number(value) {
         Some(n) if n.is_finite() => n.round().clamp(low as f64, high as f64) as u32,
         _ => default,
     }
@@ -81,20 +79,6 @@ fn coerce_bool(value: Option<&Value>, default: bool) -> bool {
 }
 
 impl Settings {
-    pub fn sanitized(mut self) -> Self {
-        self.version = 1;
-        self.threshold = self.threshold.clamp(0.01, 0.99);
-        if !self.threshold.is_finite() {
-            self.threshold = DEFAULT_THRESHOLD;
-        }
-        self.pre_roll_ms = self.pre_roll_ms.min(2000);
-        self.hangover_ms = self.hangover_ms.min(2000);
-        if !DENOISE_MODELS.iter().any(|m| m.id == self.denoise_model) {
-            self.denoise_model = DEFAULT_DENOISE_MODEL.to_string();
-        }
-        self
-    }
-
     pub fn from_json_str(text: &str) -> Self {
         let mut settings = Settings::default();
         let Ok(raw) = serde_json::from_str::<Value>(text) else {
@@ -121,13 +105,11 @@ impl Settings {
             0,
             2000,
         );
-        for key in ["input_device", "output_device"] {
-            if let Some(Value::String(value)) = map.get(key) {
-                match key {
-                    "input_device" => settings.input_device = value.clone(),
-                    _ => settings.output_device = value.clone(),
-                }
-            }
+        if let Some(Value::String(value)) = map.get("input_device") {
+            settings.input_device = value.clone();
+        }
+        if let Some(Value::String(value)) = map.get("output_device") {
+            settings.output_device = value.clone();
         }
         settings.gate_disabled = coerce_bool(map.get("gate_disabled"), false);
         settings.denoise_enabled = coerce_bool(map.get("denoise_enabled"), false);

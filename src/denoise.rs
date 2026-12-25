@@ -29,26 +29,25 @@ fn parse_csv_f32(text: &str) -> Result<Vec<f32>, String> {
         .collect()
 }
 
-fn parse_meta_int(session: &Session, key: &str) -> Result<usize, String> {
+fn meta_value(session: &Session, key: &str) -> Result<String, String> {
     let metadata = session
         .metadata()
         .map_err(|e| format!("Could not read DPDFNet metadata: {e}"))?;
     let raw = metadata
         .custom(key)
         .ok_or_else(|| format!("Unsupported DPDFNet ONNX model (missing metadata: {key})"))?;
-    raw.trim()
+    Ok(raw.to_string())
+}
+
+fn parse_meta_int(session: &Session, key: &str) -> Result<usize, String> {
+    meta_value(session, key)?
+        .trim()
         .parse::<usize>()
         .map_err(|e| format!("Invalid DPDFNet metadata {key}: {e}"))
 }
 
 fn parse_meta_csv(session: &Session, key: &str) -> Result<Vec<f32>, String> {
-    let metadata = session
-        .metadata()
-        .map_err(|e| format!("Could not read DPDFNet metadata: {e}"))?;
-    let raw = metadata
-        .custom(key)
-        .ok_or_else(|| format!("Unsupported DPDFNet ONNX model (missing metadata: {key})"))?;
-    parse_csv_f32(&raw)
+    parse_csv_f32(&meta_value(session, key)?)
 }
 
 /// Streaming wrapper for DPDFNet speech enhancement ONNX models.
@@ -74,22 +73,11 @@ pub struct DpdfNetDenoiser {
 
 impl DpdfNetDenoiser {
     pub fn new(model_path: &Path) -> Result<Self, String> {
-        let env = onnx::environment()?;
-        let session = Session::builder(&env)
-            .map_err(|e| format!("ONNX session builder failed: {e}"))?
-            .with_intra_threads(1)
-            .map_err(|e| format!("ONNX session option failed: {e}"))?
-            .with_inter_threads(1)
-            .map_err(|e| format!("ONNX session option failed: {e}"))?
-            .with_optimization_level(GraphOptimizationLevel::All)
-            .map_err(|e| format!("ONNX session option failed: {e}"))?
-            .commit_from_file(model_path)
-            .map_err(|e| {
-                format!(
-                    "Could not load noise suppression model {}: {e}",
-                    model_path.display()
-                )
-            })?;
+        let session = onnx::build_session(
+            model_path,
+            GraphOptimizationLevel::All,
+            "Could not load noise suppression model",
+        )?;
 
         let sample_rate = parse_meta_int(&session, "sample_rate")?;
         let win_len = parse_meta_int(&session, "window_length")?;
@@ -202,10 +190,10 @@ impl DpdfNetDenoiser {
             }
 
             let mut inv = vec![Complex32::new(0.0, 0.0); self.win_len];
-            for k in 0..freq_bins {
+            for (k, slot) in inv.iter_mut().take(freq_bins).enumerate() {
                 let re = enhanced_spec.get(k * 2).copied().unwrap_or(0.0);
                 let im = enhanced_spec.get(k * 2 + 1).copied().unwrap_or(0.0);
-                inv[k] = Complex32::new(re, im);
+                *slot = Complex32::new(re, im);
             }
             let half = self.win_len / 2;
             if half < self.win_len {

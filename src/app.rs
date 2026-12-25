@@ -25,7 +25,6 @@ const MUTED: Color32 = Color32::from_rgb(145, 152, 164);
 const GREEN: Color32 = Color32::from_rgb(52, 199, 123);
 const BLUE: Color32 = Color32::from_rgb(74, 144, 247);
 const GRAY: Color32 = Color32::from_rgb(118, 125, 136);
-const RED: Color32 = Color32::from_rgb(224, 82, 82);
 
 pub struct GateApp {
     settings: Settings,
@@ -56,18 +55,9 @@ impl GateApp {
         if autostart_mode {
             settings.gate_disabled = false;
         }
-        let mut inputs = Vec::new();
-        let mut outputs = Vec::new();
         let mut status_message = "Loading Silero VAD model ...".to_string();
-        let (selected_input, selected_output) = reload_device_lists(
-            &mut inputs,
-            &mut outputs,
-            &settings,
-            true,
-        );
-        if let Err(err) = &selected_input {
-            let _ = err;
-        }
+        let devices = enumerate_selected(&settings.input_device, &settings.output_device)
+            .unwrap_or_default();
 
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
@@ -89,11 +79,11 @@ impl GateApp {
 
         let autostart_enabled = autostart::is_autostart_enabled();
         Self {
-            selected_input: selected_input.ok().flatten(),
-            selected_output: selected_output.ok().flatten(),
+            selected_input: devices.selected_input,
+            selected_output: devices.selected_output,
             settings,
-            inputs,
-            outputs,
+            inputs: devices.inputs,
+            outputs: devices.outputs,
             model_path: None,
             model_rx: Some(rx),
             engine: None,
@@ -127,16 +117,12 @@ impl GateApp {
                 .map(|d| d.name.clone())
                 .unwrap_or_else(|| self.settings.output_device.clone())
         };
-        let mut inputs = Vec::new();
-        let mut outputs = Vec::new();
-        match enumerate_devices() {
-            Ok((new_inputs, new_outputs)) => {
-                inputs = new_inputs;
-                outputs = new_outputs;
-                self.selected_input = select_device_index(&inputs, &wanted_in, true);
-                self.selected_output = select_device_index(&outputs, &wanted_out, false);
-                self.inputs = inputs;
-                self.outputs = outputs;
+        match enumerate_selected(&wanted_in, &wanted_out) {
+            Ok(devices) => {
+                self.inputs = devices.inputs;
+                self.outputs = devices.outputs;
+                self.selected_input = devices.selected_input;
+                self.selected_output = devices.selected_output;
                 if self.inputs.is_empty() || self.outputs.is_empty() {
                     self.status_message = "No matching audio devices found.".to_string();
                 } else {
@@ -151,9 +137,7 @@ impl GateApp {
                 self.outputs.clear();
                 self.selected_input = None;
                 self.selected_output = None;
-                self.status_message = "Audio devices could not be queried.".to_string();
-                self.error_message = Some(err);
-                self.show_error = true;
+                self.show_error_dialog("Audio devices could not be queried.", err);
             }
         }
     }
@@ -183,14 +167,23 @@ impl GateApp {
         self.persist_settings();
     }
 
+    fn show_error_dialog(&mut self, status_message: impl Into<String>, message: String) {
+        self.status_message = status_message.into();
+        self.error_message = Some(message);
+        self.show_error = true;
+    }
+
     fn report_problem(&mut self, title: &str, message: String, silent: bool) {
         if silent {
             self.status_message = format!("{title}: {}", message.replace('\n', " "));
         } else {
-            self.status_message = title.to_string();
-            self.error_message = Some(message);
-            self.show_error = true;
+            self.show_error_dialog(title, message);
         }
+    }
+
+    fn reset_meters(&mut self) {
+        self.level_smooth = 0.0;
+        self.prob_display = 0.0;
     }
 
     fn start_gate(&mut self, silent: bool) -> bool {
@@ -213,31 +206,12 @@ impl GateApp {
             );
             return false;
         }
-        let Some(in_idx) = self.selected_input else {
-            self.report_problem(
-                "Selection missing",
-                "Please select an input and an output.".to_string(),
-                silent,
-            );
-            return false;
-        };
-        let Some(out_idx) = self.selected_output else {
-            self.report_problem(
-                "Selection missing",
-                "Please select an input and an output.".to_string(),
-                silent,
-            );
-            return false;
-        };
-        let Some(in_dev) = self.inputs.get(in_idx).cloned() else {
-            self.report_problem(
-                "Selection missing",
-                "Please select an input and an output.".to_string(),
-                silent,
-            );
-            return false;
-        };
-        let Some(out_dev) = self.outputs.get(out_idx).cloned() else {
+        let selected_devices = self
+            .selected_input
+            .and_then(|idx| self.inputs.get(idx))
+            .zip(self.selected_output.and_then(|idx| self.outputs.get(idx)))
+            .map(|(input, output)| (input.clone(), output.clone()));
+        let Some((in_dev, out_dev)) = selected_devices else {
             self.report_problem(
                 "Selection missing",
                 "Please select an input and an output.".to_string(),
@@ -278,7 +252,7 @@ impl GateApp {
         };
         match AudioEngine::start(params) {
             Ok(engine) => {
-                let route = if engine.sr_in == engine.sr_out {
+                let mut route = if engine.sr_in == engine.sr_out {
                     format!(
                         "{} Hz, {} → {} channels",
                         engine.sr_in, engine.in_ch, engine.out_ch
@@ -289,17 +263,15 @@ impl GateApp {
                         engine.sr_in, engine.in_ch, engine.sr_out, engine.out_ch
                     )
                 };
-                let mut route = route;
-                if self.settings.denoise_enabled {
-                    if let Some(info) = denoise_model_info(&self.settings.denoise_model) {
-                        route.push_str(&format!(", noise suppression: {}", info.label));
-                    }
+                if self.settings.denoise_enabled
+                    && let Some(info) = denoise_model_info(&self.settings.denoise_model)
+                {
+                    route.push_str(&format!(", noise suppression: {}", info.label));
                 }
                 self.status_message =
                     format!("Running: {}  →  {}  ({})", in_dev.name, out_dev.name, route);
                 self.engine = Some(engine);
-                self.level_smooth = 0.0;
-                self.prob_display = 0.0;
+                self.reset_meters();
                 self.persist_settings();
                 true
             }
@@ -312,43 +284,32 @@ impl GateApp {
 
     fn stop_gate(&mut self, show_error: bool, error_message: Option<String>) {
         self.engine.take();
-        self.level_smooth = 0.0;
-        self.prob_display = 0.0;
+        self.reset_meters();
         if show_error {
-            self.status_message = "Stopped due to an audio error.".to_string();
-            self.error_message = Some(error_message.unwrap_or_else(|| "Unknown error".to_string()));
-            self.show_error = true;
+            self.show_error_dialog(
+                "Stopped due to an audio error.",
+                error_message.unwrap_or_else(|| "Unknown error".to_string()),
+            );
         } else {
             self.status_message = "Stopped.".to_string();
         }
     }
 
     fn saved_devices_available(&self) -> bool {
-        if !self.settings.input_device.is_empty() {
-            let selected_name = self
-                .selected_input
-                .and_then(|idx| self.inputs.get(idx))
-                .map(|d| d.name.as_str());
-            if selected_name != Some(self.settings.input_device.as_str()) {
-                return false;
-            }
-        }
-        if !self.settings.output_device.is_empty() {
-            let selected_name = self
-                .selected_output
-                .and_then(|idx| self.outputs.get(idx))
-                .map(|d| d.name.as_str());
-            if selected_name != Some(self.settings.output_device.as_str()) {
-                return false;
-            }
-        }
-        true
+        matches_saved_device(
+            self.selected_input,
+            &self.inputs,
+            &self.settings.input_device,
+        ) && matches_saved_device(
+            self.selected_output,
+            &self.outputs,
+            &self.settings.output_device,
+        )
     }
 
     fn poll_engine(&mut self) {
         let Some(status) = self.engine.as_ref().map(|e| e.status.clone()) else {
-            self.prob_display = 0.0;
-            self.level_smooth = 0.0;
+            self.reset_meters();
             return;
         };
         let prob = status.prob().clamp(0.0, 1.0);
@@ -382,9 +343,7 @@ impl GateApp {
                 }
                 Err(err) => {
                     self.model_path = None;
-                    self.status_message = "Silero VAD model is not available.".to_string();
-                    self.error_message = Some(err);
-                    self.show_error = true;
+                    self.show_error_dialog("Silero VAD model is not available.", err);
                 }
             }
         }
@@ -407,6 +366,14 @@ impl GateApp {
         }
     }
 
+    fn schedule_autostart_retry(&mut self, ctx: &egui::Context) {
+        self.autostart_attempts += 1;
+        self.next_autostart_try = Instant::now() + Duration::from_secs(2);
+        if self.autostart_attempts >= 5 && self.tray.is_none() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        }
+    }
+
     fn poll_autostart(&mut self, ctx: &egui::Context) {
         if !self.autostart_mode || self.engine.is_some() || self.autostart_attempts >= 5 {
             return;
@@ -417,34 +384,242 @@ impl GateApp {
         self.settings.gate_disabled = false;
         if !self.saved_devices_available() {
             self.status_message = "Autostart: waiting for the saved audio devices ...".to_string();
-            self.autostart_attempts += 1;
-            self.next_autostart_try = Instant::now() + Duration::from_secs(2);
+            self.schedule_autostart_retry(ctx);
             if self.autostart_attempts >= 5 {
                 self.status_message =
                     "Autostart: saved input or output device was not found.".to_string();
-                if self.tray.is_none() {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                }
             }
             return;
         }
         if self.start_gate(true) {
             self.autostart_attempts = 0;
         } else {
-            self.autostart_attempts += 1;
-            self.next_autostart_try = Instant::now() + Duration::from_secs(2);
-            if self.autostart_attempts >= 5 && self.tray.is_none() {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            self.schedule_autostart_retry(ctx);
+        }
+    }
+
+    fn draw_audio_devices_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        running: bool,
+        actions: &mut UiActions,
+    ) {
+        card(ui, "Audio devices", |ui| {
+            ui.add_enabled_ui(!running, |ui| {
+                egui::Grid::new("devices_grid")
+                    .num_columns(3)
+                    .spacing([12.0, 10.0])
+                    .show(ui, |ui| {
+                        ui.label(RichText::new("Input (recording source)").color(TEXT));
+                        if device_combo(
+                            ui,
+                            "input_device",
+                            &self.inputs,
+                            &mut self.selected_input,
+                            "No input device",
+                        ) {
+                            actions.changed = true;
+                        }
+                        if ui.button("Refresh").clicked() {
+                            actions.refresh_requested = true;
+                        }
+                        ui.end_row();
+
+                        ui.label(RichText::new("Output (for other programs)").color(TEXT));
+                        if device_combo(
+                            ui,
+                            "output_device",
+                            &self.outputs,
+                            &mut self.selected_output,
+                            "No output device",
+                        ) {
+                            actions.changed = true;
+                        }
+                        ui.label("");
+                        ui.end_row();
+                    });
+            });
+            if let Some(idx) = self.selected_output
+                && let Some(dev) = self.outputs.get(idx)
+            {
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(output_hint(&dev.name))
+                        .size(12.5)
+                        .color(MUTED),
+                );
+            }
+        });
+    }
+
+    fn apply_autostart_setting(&mut self, requested: bool, autostart_enabled: &mut bool) {
+        match autostart::set_autostart_enabled(requested) {
+            Ok(()) => {
+                self.status_message = if requested {
+                    "Autostart enabled: on next login the program starts in the notification area and activates the gate automatically.".to_string()
+                } else {
+                    "Autostart disabled.".to_string()
+                };
+            }
+            Err(err) => {
+                *autostart_enabled = autostart::is_autostart_enabled();
+                self.show_error_dialog("Autostart could not be changed.", err);
             }
         }
     }
 
+    fn draw_vad_settings_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        running: bool,
+        actions: &mut UiActions,
+    ) {
+        let mut threshold = self.settings.threshold;
+        let mut pre_roll = self.settings.pre_roll_ms;
+        let mut hangover = self.settings.hangover_ms;
+        let mut denoise_enabled = self.settings.denoise_enabled;
+        let mut denoise_model = self.settings.denoise_model.clone();
+        let mut autostart_enabled = self.autostart_enabled;
+        let mut settings_changed = false;
+
+        card(ui, "VAD settings", |ui| {
+            ui.add_enabled_ui(!running, |ui| {
+                draw_vad_grid(
+                    ui,
+                    &mut threshold,
+                    &mut pre_roll,
+                    &mut hangover,
+                    &mut settings_changed,
+                );
+                ui.add_space(6.0);
+                if ui
+                    .checkbox(
+                        &mut denoise_enabled,
+                        "Noise suppression (DPDFNet, before VAD)",
+                    )
+                    .changed()
+                {
+                    settings_changed = true;
+                }
+                if denoise_enabled {
+                    draw_denoise_model_row(ui, &mut denoise_model, &mut settings_changed);
+                }
+            });
+
+            ui.add_space(6.0);
+            if ui
+                .checkbox(
+                    &mut autostart_enabled,
+                    "Start automatically when the PC starts (in the notification area; the gate is activated automatically)",
+                )
+                .changed()
+            {
+                let requested = autostart_enabled;
+                self.apply_autostart_setting(requested, &mut autostart_enabled);
+            }
+
+            if settings_changed {
+                self.settings.threshold = threshold.clamp(0.01, 0.99);
+                self.settings.pre_roll_ms = pre_roll.min(2000);
+                self.settings.hangover_ms = hangover.min(2000);
+                self.settings.denoise_enabled = denoise_enabled;
+                self.settings.denoise_model = denoise_model;
+                actions.changed = true;
+            }
+            self.autostart_enabled = autostart_enabled;
+        });
+    }
+
+    fn draw_live_monitor_card(&mut self, ui: &mut egui::Ui) {
+        card(ui, "Live monitor", |ui| {
+            let (gate_enabled, speech_active, gate_open) = match &self.engine {
+                Some(engine) => (
+                    engine.status.gate_enabled(),
+                    engine.status.speech_active(),
+                    engine.status.gate_open(),
+                ),
+                None => (!self.settings.gate_disabled, false, false),
+            };
+            let (label, color) = if self.engine.is_none() {
+                ("OFF", GRAY)
+            } else if !gate_enabled {
+                ("PASSTHROUGH", BLUE)
+            } else if gate_open {
+                ("SPEECH", GREEN)
+            } else {
+                ("SILENCE", GRAY)
+            };
+            ui.horizontal(|ui| {
+                let (dot_rect, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
+                ui.painter().circle_filled(dot_rect.center(), 7.5, color);
+                ui.label(RichText::new(label).size(16.0).strong().color(color));
+                ui.with_layout(
+                    egui::Layout::right_to_left(egui::Align::Center),
+                    |ui| {
+                        ui.label(
+                            RichText::new(format!("{:.2}", self.prob_display))
+                                .size(16.0)
+                                .strong()
+                                .color(TEXT),
+                        );
+                    },
+                );
+            });
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new(format!(
+                    "Speech probability  (threshold {:.2})",
+                    self.settings.threshold
+                ))
+                .size(13.0)
+                .color(MUTED),
+            );
+            meter(
+                ui,
+                self.prob_display,
+                if speech_active { GREEN } else { BLUE },
+                Some(self.settings.threshold),
+            );
+            ui.add_space(10.0);
+            ui.label(RichText::new("Input level").size(13.0).color(MUTED));
+            meter(ui, self.level_smooth, BLUE, None);
+        });
+    }
+
+    fn draw_controls(&mut self, ui: &mut egui::Ui, running: bool, actions: &mut UiActions) {
+        ui.horizontal(|ui| {
+            let start_text = if running { "Stop" } else { "Start" };
+            let start_fill = if running {
+                Color32::from_rgb(120, 44, 44)
+            } else {
+                Color32::from_rgb(38, 112, 78)
+            };
+            if ui
+                .add_sized(
+                    [140.0, 42.0],
+                    egui::Button::new(RichText::new(start_text).size(16.0).strong())
+                        .fill(start_fill),
+                )
+                .clicked()
+            {
+                actions.start_stop_requested = true;
+            }
+            let gate_text = tray::toggle_gate_label(self.settings.gate_disabled);
+            if ui
+                .add_sized(
+                    [140.0, 42.0],
+                    egui::Button::new(RichText::new(gate_text).size(14.0)),
+                )
+                .clicked()
+            {
+                actions.toggle_gate_requested = true;
+            }
+        });
+    }
+
     fn draw_ui(&mut self, ui: &mut egui::Ui) {
         let running = self.engine.is_some();
-        let mut changed = false;
-        let mut refresh_requested = false;
-        let mut start_stop_requested = false;
-        let mut toggle_gate_requested = false;
+        let mut actions = UiActions::default();
 
         egui::CentralPanel::default()
             .frame(
@@ -454,320 +629,14 @@ impl GateApp {
             )
             .show(ui, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.vertical(|ui| {
-                            ui.label(
-                                RichText::new(APP_NAME)
-                                    .size(25.0)
-                                    .strong()
-                                    .color(TEXT),
-                            );
-                            ui.label(
-                                RichText::new(
-                                    "Forwards audio only while Silero VAD detects speech. During silence, digital silence is output.",
-                                )
-                                .size(13.0)
-                                .color(MUTED),
-                            );
-                        });
-                    });
+                    draw_header(ui);
                     ui.add_space(14.0);
 
-                    card(ui, "Audio devices", |ui| {
-                        ui.add_enabled_ui(!running, |ui| {
-                            egui::Grid::new("devices_grid")
-                                .num_columns(3)
-                                .spacing([12.0, 10.0])
-                                .show(ui, |ui| {
-                                    ui.label(RichText::new("Input (recording source)").color(TEXT));
-                                    let selected_label = self
-                                        .selected_input
-                                        .and_then(|idx| self.inputs.get(idx))
-                                        .map(|d| d.label.clone())
-                                        .unwrap_or_else(|| "No input device".to_string());
-                                    let inputs = &self.inputs;
-                                    let selected = &mut self.selected_input;
-                                    egui::ComboBox::from_id_salt("input_device")
-                                        .width(ui.available_width() - 150.0)
-                                        .selected_text(selected_label)
-                                        .show_ui(ui, |ui| {
-                                            for (idx, dev) in inputs.iter().enumerate() {
-                                                if ui
-                                                    .selectable_value(
-                                                        selected,
-                                                        Some(idx),
-                                                        &dev.label,
-                                                    )
-                                                    .changed()
-                                                {
-                                                    changed = true;
-                                                }
-                                            }
-                                        });
-                                    if ui.button("Refresh").clicked() {
-                                        refresh_requested = true;
-                                    }
-                                    ui.end_row();
+                    self.draw_audio_devices_card(ui, running, &mut actions);
+                    self.draw_vad_settings_card(ui, running, &mut actions);
+                    self.draw_live_monitor_card(ui);
+                    self.draw_controls(ui, running, &mut actions);
 
-                                    ui.label(RichText::new("Output (for other programs)").color(TEXT));
-                                    let selected_label = self
-                                        .selected_output
-                                        .and_then(|idx| self.outputs.get(idx))
-                                        .map(|d| d.label.clone())
-                                        .unwrap_or_else(|| "No output device".to_string());
-                                    let outputs = &self.outputs;
-                                    let selected = &mut self.selected_output;
-                                    egui::ComboBox::from_id_salt("output_device")
-                                        .width(ui.available_width() - 150.0)
-                                        .selected_text(selected_label)
-                                        .show_ui(ui, |ui| {
-                                            for (idx, dev) in outputs.iter().enumerate() {
-                                                if ui
-                                                    .selectable_value(
-                                                        selected,
-                                                        Some(idx),
-                                                        &dev.label,
-                                                    )
-                                                    .changed()
-                                                {
-                                                    changed = true;
-                                                }
-                                            }
-                                        });
-                                    ui.label("");
-                                    ui.end_row();
-                                });
-                        });
-                        if let Some(idx) = self.selected_output
-                            && let Some(dev) = self.outputs.get(idx)
-                        {
-                            ui.add_space(6.0);
-                            ui.label(
-                                RichText::new(output_hint(&dev.name))
-                                    .size(12.5)
-                                    .color(MUTED),
-                            );
-                        }
-                    });
-
-                    card(ui, "VAD settings", |ui| {
-                        let mut threshold = self.settings.threshold;
-                        let mut pre_roll = self.settings.pre_roll_ms;
-                        let mut hangover = self.settings.hangover_ms;
-                        let mut denoise_enabled = self.settings.denoise_enabled;
-                        let mut denoise_model = self.settings.denoise_model.clone();
-                        let mut autostart_enabled = self.autostart_enabled;
-                        let mut settings_changed = false;
-
-                        ui.add_enabled_ui(!running, |ui| {
-                            egui::Grid::new("vad_grid")
-                                .num_columns(3)
-                                .spacing([14.0, 10.0])
-                                .show(ui, |ui| {
-                                    ui.label("Speech threshold");
-                                    let slider = egui::Slider::new(&mut threshold, 0.01..=0.99)
-                                        .fixed_decimals(2);
-                                    if ui.add(slider).changed() {
-                                        settings_changed = true;
-                                    }
-                                    ui.label(format!("{threshold:.2}"));
-                                    ui.end_row();
-
-                                    ui.label("Pre-roll max. (ms)");
-                                    if ui
-                                        .add(
-                                            egui::Slider::new(&mut pre_roll, 0..=2000)
-                                                .step_by(10.0)
-                                                .suffix(" ms"),
-                                        )
-                                        .changed()
-                                    {
-                                        settings_changed = true;
-                                    }
-                                    ui.label("");
-                                    ui.end_row();
-
-                                    ui.label("Hangover (ms)");
-                                    if ui
-                                        .add(
-                                            egui::Slider::new(&mut hangover, 0..=2000)
-                                                .step_by(10.0)
-                                                .suffix(" ms"),
-                                        )
-                                        .changed()
-                                    {
-                                        settings_changed = true;
-                                    }
-                                    ui.label("");
-                                    ui.end_row();
-                                });
-                            ui.add_space(6.0);
-                            if ui
-                                .checkbox(
-                                    &mut denoise_enabled,
-                                    "Noise suppression (DPDFNet, before VAD)",
-                                )
-                                .changed()
-                            {
-                                settings_changed = true;
-                            }
-                            if denoise_enabled {
-                                ui.horizontal(|ui| {
-                                    ui.label(RichText::new("Model").color(MUTED));
-                                    let selected_label = denoise_model_info(&denoise_model)
-                                        .map(|m| m.label.to_string())
-                                        .unwrap_or_else(|| denoise_model.clone());
-                                    egui::ComboBox::from_id_salt("denoise_model")
-                                        .width(280.0)
-                                        .selected_text(selected_label)
-                                        .show_ui(ui, |ui| {
-                                            for info in DENOISE_MODELS {
-                                                if ui
-                                                    .selectable_value(
-                                                        &mut denoise_model,
-                                                        info.id.to_string(),
-                                                        info.label,
-                                                    )
-                                                    .changed()
-                                                {
-                                                    settings_changed = true;
-                                                }
-                                            }
-                                        });
-                                    ui.label(
-                                        RichText::new("(model is downloaded on first start)")
-                                            .size(12.0)
-                                            .color(MUTED),
-                                    );
-                                });
-                            }
-                        });
-
-                        ui.add_space(6.0);
-                        if ui
-                            .checkbox(
-                                &mut autostart_enabled,
-                                "Start automatically when the PC starts (in the notification area; the gate is activated automatically)",
-                            )
-                            .changed()
-                        {
-                            match autostart::set_autostart_enabled(autostart_enabled) {
-                                Ok(()) => {
-                                    self.status_message = if autostart_enabled {
-                                        "Autostart enabled: on next login the program starts in the notification area and activates the gate automatically.".to_string()
-                                    } else {
-                                        "Autostart disabled.".to_string()
-                                    };
-                                }
-                                Err(err) => {
-                                    autostart_enabled = autostart::is_autostart_enabled();
-                                    self.status_message = "Autostart could not be changed.".to_string();
-                                    self.error_message = Some(err);
-                                    self.show_error = true;
-                                }
-                            }
-                        }
-
-                        if settings_changed {
-                            self.settings.threshold = threshold.clamp(0.01, 0.99);
-                            self.settings.pre_roll_ms = pre_roll.min(2000);
-                            self.settings.hangover_ms = hangover.min(2000);
-                            self.settings.denoise_enabled = denoise_enabled;
-                            self.settings.denoise_model = denoise_model;
-                            changed = true;
-                        }
-                        self.autostart_enabled = autostart_enabled;
-                    });
-
-                    card(ui, "Live monitor", |ui| {
-                        let (gate_enabled, speech_active, error) = match &self.engine {
-                            Some(engine) => (
-                                engine.status.gate_enabled(),
-                                engine.status.speech_active(),
-                                None,
-                            ),
-                            None => (!self.settings.gate_disabled, false, None::<String>),
-                        };
-                        let _ = error;
-                        let (label, color) = if self.engine.is_none() {
-                            ("OFF", GRAY)
-                        } else if !gate_enabled {
-                            ("PASSTHROUGH", BLUE)
-                        } else if speech_active {
-                            ("SPEECH", GREEN)
-                        } else {
-                            ("SILENCE", GRAY)
-                        };
-                        ui.horizontal(|ui| {
-                            let (dot_rect, _) =
-                                ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
-                            ui.painter()
-                                .circle_filled(dot_rect.center(), 7.5, color);
-                            ui.label(RichText::new(label).size(16.0).strong().color(color));
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    ui.label(
-                                        RichText::new(format!("{:.2}", self.prob_display))
-                                            .size(16.0)
-                                            .strong()
-                                            .color(TEXT),
-                                    );
-                                },
-                            );
-                        });
-                        ui.add_space(8.0);
-                        ui.label(
-                            RichText::new(format!(
-                                "Speech probability  (threshold {:.2})",
-                                self.settings.threshold
-                            ))
-                            .size(13.0)
-                            .color(MUTED),
-                        );
-                        meter(
-                            ui,
-                            self.prob_display,
-                            if speech_active { GREEN } else { BLUE },
-                            Some(self.settings.threshold),
-                        );
-                        ui.add_space(10.0);
-                        ui.label(RichText::new("Input level").size(13.0).color(MUTED));
-                        meter(ui, self.level_smooth, BLUE, None);
-                    });
-
-                    ui.horizontal(|ui| {
-                        let start_text = if running { "Stop" } else { "Start" };
-                        let start_fill = if running {
-                            Color32::from_rgb(120, 44, 44)
-                        } else {
-                            Color32::from_rgb(38, 112, 78)
-                        };
-                        if ui
-                            .add_sized(
-                                [140.0, 42.0],
-                                egui::Button::new(RichText::new(start_text).size(16.0).strong())
-                                    .fill(start_fill),
-                            )
-                            .clicked()
-                        {
-                            start_stop_requested = true;
-                        }
-                        let gate_text = if self.settings.gate_disabled {
-                            "Enable gate"
-                        } else {
-                            "Disable gate"
-                        };
-                        if ui
-                            .add_sized(
-                                [140.0, 42.0],
-                                egui::Button::new(RichText::new(gate_text).size(14.0)),
-                            )
-                            .clicked()
-                        {
-                            toggle_gate_requested = true;
-                        }
-                    });
                     ui.add_space(8.0);
                     ui.label(
                         RichText::new(&self.status_message)
@@ -783,16 +652,16 @@ impl GateApp {
                 });
             });
 
-        if refresh_requested {
+        if actions.refresh_requested {
             self.reload_devices(false, false);
         }
-        if changed {
+        if actions.changed {
             self.persist_settings();
         }
-        if toggle_gate_requested {
+        if actions.toggle_gate_requested {
             self.toggle_gate();
         }
-        if start_stop_requested {
+        if actions.start_stop_requested {
             if self.engine.is_some() {
                 self.stop_gate(false, None);
             } else {
@@ -928,30 +797,169 @@ fn meter(ui: &mut egui::Ui, value: f32, color: Color32, marker: Option<f32>) {
     }
 }
 
-fn reload_device_lists(
-    inputs: &mut Vec<DeviceInfo>,
-    outputs: &mut Vec<DeviceInfo>,
-    settings: &Settings,
-    _initial: bool,
-) -> (
-    Result<Option<usize>, String>,
-    Result<Option<usize>, String>,
+#[derive(Default)]
+struct UiActions {
+    changed: bool,
+    refresh_requested: bool,
+    start_stop_requested: bool,
+    toggle_gate_requested: bool,
+}
+
+#[derive(Default)]
+struct DeviceSnapshot {
+    inputs: Vec<DeviceInfo>,
+    outputs: Vec<DeviceInfo>,
+    selected_input: Option<usize>,
+    selected_output: Option<usize>,
+}
+
+fn enumerate_selected(wanted_in: &str, wanted_out: &str) -> Result<DeviceSnapshot, String> {
+    let (inputs, outputs) = enumerate_devices()?;
+    Ok(DeviceSnapshot {
+        selected_input: select_device_index(&inputs, wanted_in, true),
+        selected_output: select_device_index(&outputs, wanted_out, false),
+        inputs,
+        outputs,
+    })
+}
+
+fn matches_saved_device(
+    selected: Option<usize>,
+    devices: &[DeviceInfo],
+    saved_name: &str,
+) -> bool {
+    saved_name.is_empty()
+        || selected
+            .and_then(|idx| devices.get(idx))
+            .is_some_and(|device| device.name == saved_name)
+}
+
+fn draw_header(ui: &mut egui::Ui) {
+    ui.horizontal(|ui| {
+        ui.vertical(|ui| {
+            ui.label(
+                RichText::new(APP_NAME)
+                    .size(25.0)
+                    .strong()
+                    .color(TEXT),
+            );
+            ui.label(
+                RichText::new(
+                    "Forwards audio only while Silero VAD detects speech. During silence, digital silence is output.",
+                )
+                .size(13.0)
+                .color(MUTED),
+            );
+        });
+    });
+}
+
+fn device_combo(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    devices: &[DeviceInfo],
+    selected: &mut Option<usize>,
+    empty_label: &str,
+) -> bool {
+    let selected_label = selected
+        .and_then(|idx| devices.get(idx))
+        .map(|dev| dev.label.clone())
+        .unwrap_or_else(|| empty_label.to_string());
+    let mut changed = false;
+    egui::ComboBox::from_id_salt(id_salt)
+        .width(ui.available_width() - 150.0)
+        .selected_text(selected_label)
+        .show_ui(ui, |ui| {
+            for (idx, dev) in devices.iter().enumerate() {
+                if ui
+                    .selectable_value(selected, Some(idx), &dev.label)
+                    .changed()
+                {
+                    changed = true;
+                }
+            }
+        });
+    changed
+}
+
+fn draw_vad_grid(
+    ui: &mut egui::Ui,
+    threshold: &mut f32,
+    pre_roll: &mut u32,
+    hangover: &mut u32,
+    settings_changed: &mut bool,
 ) {
-    match enumerate_devices() {
-        Ok((new_inputs, new_outputs)) => {
-            *inputs = new_inputs;
-            *outputs = new_outputs;
-            (
-                Ok(select_device_index(inputs, &settings.input_device, true)),
-                Ok(select_device_index(outputs, &settings.output_device, false)),
-            )
-        }
-        Err(err) => {
-            inputs.clear();
-            outputs.clear();
-            (Err(err.clone()), Err(err))
-        }
-    }
+    egui::Grid::new("vad_grid")
+        .num_columns(3)
+        .spacing([14.0, 10.0])
+        .show(ui, |ui| {
+            ui.label("Speech threshold");
+            let slider = egui::Slider::new(threshold, 0.01..=0.99).fixed_decimals(2);
+            if ui.add(slider).changed() {
+                *settings_changed = true;
+            }
+            ui.label(format!("{:.2}", *threshold));
+            ui.end_row();
+
+            ui.label("Pre-roll max. (ms)");
+            if ui
+                .add(
+                    egui::Slider::new(pre_roll, 0..=2000)
+                        .step_by(10.0)
+                        .suffix(" ms"),
+                )
+                .changed()
+            {
+                *settings_changed = true;
+            }
+            ui.label("");
+            ui.end_row();
+
+            ui.label("Hangover (ms)");
+            if ui
+                .add(
+                    egui::Slider::new(hangover, 0..=2000)
+                        .step_by(10.0)
+                        .suffix(" ms"),
+                )
+                .changed()
+            {
+                *settings_changed = true;
+            }
+            ui.label("");
+            ui.end_row();
+        });
+}
+
+fn draw_denoise_model_row(
+    ui: &mut egui::Ui,
+    denoise_model: &mut String,
+    settings_changed: &mut bool,
+) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Model").color(MUTED));
+        let selected_label = denoise_model_info(denoise_model)
+            .map(|m| m.label.to_string())
+            .unwrap_or_else(|| denoise_model.clone());
+        egui::ComboBox::from_id_salt("denoise_model")
+            .width(280.0)
+            .selected_text(selected_label)
+            .show_ui(ui, |ui| {
+                for info in DENOISE_MODELS {
+                    if ui
+                        .selectable_value(denoise_model, info.id.to_string(), info.label)
+                        .changed()
+                    {
+                        *settings_changed = true;
+                    }
+                }
+            });
+        ui.label(
+            RichText::new("(model is downloaded on first start)")
+                .size(12.0)
+                .color(MUTED),
+        );
+    });
 }
 
 fn select_device_index(

@@ -1,5 +1,7 @@
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{BufferSize, Device, SampleFormat, Stream, StreamConfig};
+use cpal::{
+    BufferSize, Device, SampleFormat, Stream, StreamConfig, SupportedStreamConfigRange,
+};
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded};
 use crossbeam_queue::ArrayQueue;
 use std::path::PathBuf;
@@ -27,8 +29,15 @@ pub struct DeviceInfo {
     pub device: Device,
     pub name: String,
     pub label: String,
-    pub max_channels: u16,
-    pub default_sr: u32,
+}
+
+fn max_supported_channels<I>(ranges: Result<I, cpal::Error>) -> u16
+where
+    I: Iterator<Item = SupportedStreamConfigRange>,
+{
+    ranges
+        .map(|ranges| ranges.map(|r| r.channels()).max().unwrap_or(0))
+        .unwrap_or(0)
 }
 
 pub fn enumerate_devices() -> Result<(Vec<DeviceInfo>, Vec<DeviceInfo>), String> {
@@ -55,49 +64,15 @@ pub fn enumerate_devices() -> Result<(Vec<DeviceInfo>, Vec<DeviceInfo>), String>
             name.clone()
         };
 
-        if let Ok(ranges) = device.supported_input_configs() {
-            let ranges: Vec<_> = ranges.collect();
-            let max_channels = ranges.iter().map(|r| r.channels()).max().unwrap_or(0);
-            if max_channels > 0 {
-                let default_sr = device
-                    .default_input_config()
-                    .map(|c| c.sample_rate())
-                    .unwrap_or_else(|_| {
-                        ranges
-                            .first()
-                            .map(|r| r.max_sample_rate())
-                            .unwrap_or(48_000)
-                    });
-                inputs.push(DeviceInfo {
-                    device: device.clone(),
-                    name: name.clone(),
-                    label: label.clone(),
-                    max_channels,
-                    default_sr,
-                });
-            }
+        if max_supported_channels(device.supported_input_configs()) > 0 {
+            inputs.push(DeviceInfo {
+                device: device.clone(),
+                name: name.clone(),
+                label: label.clone(),
+            });
         }
-        if let Ok(ranges) = device.supported_output_configs() {
-            let ranges: Vec<_> = ranges.collect();
-            let max_channels = ranges.iter().map(|r| r.channels()).max().unwrap_or(0);
-            if max_channels > 0 {
-                let default_sr = device
-                    .default_output_config()
-                    .map(|c| c.sample_rate())
-                    .unwrap_or_else(|_| {
-                        ranges
-                            .first()
-                            .map(|r| r.max_sample_rate())
-                            .unwrap_or(48_000)
-                    });
-                outputs.push(DeviceInfo {
-                    device,
-                    name,
-                    label,
-                    max_channels,
-                    default_sr,
-                });
-            }
+        if max_supported_channels(device.supported_output_configs()) > 0 {
+            outputs.push(DeviceInfo { device, name, label });
         }
     }
     Ok((inputs, outputs))
@@ -128,20 +103,27 @@ pub fn preferred_output_index(outputs: &[DeviceInfo]) -> Option<usize> {
     (!outputs.is_empty()).then_some(0)
 }
 
+fn supported_ranges(
+    device: &Device,
+    is_input: bool,
+) -> Result<Vec<SupportedStreamConfigRange>, String> {
+    if is_input {
+        Ok(device
+            .supported_input_configs()
+            .map_err(|e| format!("Input formats could not be queried: {e}"))?
+            .collect())
+    } else {
+        Ok(device
+            .supported_output_configs()
+            .map_err(|e| format!("Output formats could not be queried: {e}"))?
+            .collect())
+    }
+}
+
 /// Chooses an F32 stream configuration with at most two channels and one of the
 /// preferred sample rates.
 fn choose_config(device: &Device, is_input: bool, default_sr: u32) -> Result<(u16, u32), String> {
-    let ranges: Vec<_> = if is_input {
-        device
-            .supported_input_configs()
-            .map_err(|e| format!("Input formats could not be queried: {e}"))?
-            .collect()
-    } else {
-        device
-            .supported_output_configs()
-            .map_err(|e| format!("Output formats could not be queried: {e}"))?
-            .collect()
-    };
+    let ranges = supported_ranges(device, is_input)?;
     let f32_ranges: Vec<_> = ranges
         .into_iter()
         .filter(|r| r.sample_format() == SampleFormat::F32)
@@ -152,7 +134,7 @@ fn choose_config(device: &Device, is_input: bool, default_sr: u32) -> Result<(u1
         );
     }
     let max_channels = f32_ranges.iter().map(|r| r.channels()).max().unwrap_or(1);
-    let mut channels_to_try = vec![max_channels.min(2).max(1)];
+    let mut channels_to_try = vec![max_channels.clamp(1, 2)];
     if !channels_to_try.contains(&1) {
         channels_to_try.push(1);
     }
@@ -232,7 +214,6 @@ impl AudioEngine {
 
         let status = Arc::new(SharedStatus::new());
         status.set_gate_enabled(params.gate_enabled);
-        status.set_running(true);
 
         let out_queue: Arc<ArrayQueue<Vec<f32>>> = Arc::new(ArrayQueue::new(300));
         let (in_tx, in_rx): (Sender<Vec<f32>>, Receiver<Vec<f32>>) = bounded(100);
@@ -271,77 +252,30 @@ impl AudioEngine {
             }
         });
 
-        let fixed_in_config = StreamConfig {
-            channels: in_ch,
-            sample_rate: sr_in,
-            buffer_size: BufferSize::Fixed(in_blocksize as u32),
-        };
-        let input_stream = match build_input_stream(
+        let input_stream = open_input_stream(
             &params.input_device,
-            fixed_in_config,
             in_ch,
+            sr_in,
             in_blocksize,
-            in_tx.clone(),
+            in_tx,
             status.clone(),
-        ) {
-            Ok(stream) => stream,
-            Err(first_err) => {
-                let default_in_config = StreamConfig {
-                    channels: in_ch,
-                    sample_rate: sr_in,
-                    buffer_size: BufferSize::Default,
-                };
-                build_input_stream(
-                    &params.input_device,
-                    default_in_config,
-                    in_ch,
-                    in_blocksize,
-                    in_tx,
-                    status.clone(),
-                )
-                .map_err(|second_err| format!("{first_err}; fallback: {second_err}"))?
-            }
-        };
-
-        let fixed_out_config = StreamConfig {
-            channels: out_ch,
-            sample_rate: sr_out,
-            buffer_size: BufferSize::Fixed(out_blocksize as u32),
-        };
-        let output_stream = match build_output_stream(
+        )?;
+        let output_stream = open_output_stream(
             &params.output_device,
-            fixed_out_config,
-            out_queue.clone(),
+            out_ch,
+            sr_out,
+            out_blocksize,
+            out_queue,
             status.clone(),
-        ) {
-            Ok(stream) => stream,
-            Err(first_err) => {
-                let default_out_config = StreamConfig {
-                    channels: out_ch,
-                    sample_rate: sr_out,
-                    buffer_size: BufferSize::Default,
-                };
-                build_output_stream(
-                    &params.output_device,
-                    default_out_config,
-                    out_queue,
-                    status.clone(),
-                )
-                .map_err(|second_err| format!("{first_err}; fallback: {second_err}"))?
-            }
-        };
+        )?;
 
         if let Err(err) = output_stream.play() {
-            stop.store(true, Ordering::Relaxed);
-            let _ = worker.join();
-            status.set_running(false);
+            stop_worker(&stop, worker);
             return Err(format!("Output stream could not start: {err}"));
         }
         if let Err(err) = input_stream.play() {
             let _ = output_stream.pause();
-            stop.store(true, Ordering::Relaxed);
-            let _ = worker.join();
-            status.set_running(false);
+            stop_worker(&stop, worker);
             return Err(format!("Input stream could not start: {err}"));
         }
 
@@ -375,9 +309,74 @@ impl Drop for AudioEngine {
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
-        self.status.set_running(false);
         self.status.set_speech_active(false);
         self.status.set_gate_open(false);
+    }
+}
+
+fn stop_worker(stop: &Arc<AtomicBool>, worker: JoinHandle<()>) {
+    stop.store(true, Ordering::Relaxed);
+    let _ = worker.join();
+}
+
+fn open_input_stream(
+    device: &Device,
+    channels: u16,
+    sample_rate: u32,
+    blocksize: usize,
+    tx: Sender<Vec<f32>>,
+    status: Arc<SharedStatus>,
+) -> Result<Stream, String> {
+    let fixed_config = StreamConfig {
+        channels,
+        sample_rate,
+        buffer_size: BufferSize::Fixed(blocksize as u32),
+    };
+    match build_input_stream(
+        device,
+        fixed_config,
+        channels,
+        blocksize,
+        tx.clone(),
+        status.clone(),
+    ) {
+        Ok(stream) => Ok(stream),
+        Err(first_err) => {
+            let default_config = StreamConfig {
+                channels,
+                sample_rate,
+                buffer_size: BufferSize::Default,
+            };
+            build_input_stream(device, default_config, channels, blocksize, tx, status)
+                .map_err(|second_err| format!("{first_err}; fallback: {second_err}"))
+        }
+    }
+}
+
+fn open_output_stream(
+    device: &Device,
+    channels: u16,
+    sample_rate: u32,
+    blocksize: usize,
+    out_queue: Arc<ArrayQueue<Vec<f32>>>,
+    status: Arc<SharedStatus>,
+) -> Result<Stream, String> {
+    let fixed_config = StreamConfig {
+        channels,
+        sample_rate,
+        buffer_size: BufferSize::Fixed(blocksize as u32),
+    };
+    match build_output_stream(device, fixed_config, out_queue.clone(), status.clone()) {
+        Ok(stream) => Ok(stream),
+        Err(first_err) => {
+            let default_config = StreamConfig {
+                channels,
+                sample_rate,
+                buffer_size: BufferSize::Default,
+            };
+            build_output_stream(device, default_config, out_queue, status)
+                .map_err(|second_err| format!("{first_err}; fallback: {second_err}"))
+        }
     }
 }
 

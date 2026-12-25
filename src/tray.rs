@@ -1,10 +1,17 @@
-use std::sync::Arc;
-use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
+use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 pub const MENU_SHOW: &str = "silero-gate-show";
 pub const MENU_TOGGLE: &str = "silero-gate-toggle";
 pub const MENU_QUIT: &str = "silero-gate-quit";
+
+pub fn toggle_gate_label(gate_disabled: bool) -> &'static str {
+    if gate_disabled {
+        "Enable gate"
+    } else {
+        "Disable gate"
+    }
+}
 
 pub struct TrayHandle {
     _tray: TrayIcon,
@@ -13,8 +20,7 @@ pub struct TrayHandle {
 
 impl TrayHandle {
     pub fn set_gate_disabled(&self, disabled: bool) {
-        self.toggle_item
-            .set_text(if disabled { "Enable gate" } else { "Disable gate" });
+        self.toggle_item.set_text(toggle_gate_label(disabled));
     }
 }
 
@@ -29,11 +35,7 @@ pub fn create_tray(gate_disabled: bool) -> Result<TrayHandle, String> {
     let show_item = MenuItem::with_id(MENU_SHOW, "Show window", true, None);
     let toggle_item = MenuItem::with_id(
         MENU_TOGGLE,
-        if gate_disabled {
-            "Enable gate"
-        } else {
-            "Disable gate"
-        },
+        toggle_gate_label(gate_disabled),
         true,
         None,
     );
@@ -70,15 +72,12 @@ pub fn poll_tray_commands() -> Vec<TrayCommand> {
     let mut commands = Vec::new();
     for _ in 0..20 {
         match MenuEvent::receiver().try_recv() {
-            Ok(event) => {
-                if event.id == MenuId::new(MENU_SHOW) {
-                    commands.push(TrayCommand::Show);
-                } else if event.id == MenuId::new(MENU_TOGGLE) {
-                    commands.push(TrayCommand::ToggleGate);
-                } else if event.id == MenuId::new(MENU_QUIT) {
-                    commands.push(TrayCommand::Quit);
-                }
-            }
+            Ok(event) => match event.id.as_ref() {
+                id if id == MENU_SHOW => commands.push(TrayCommand::Show),
+                id if id == MENU_TOGGLE => commands.push(TrayCommand::ToggleGate),
+                id if id == MENU_QUIT => commands.push(TrayCommand::Quit),
+                _ => {}
+            },
             Err(_) => break,
         }
     }
