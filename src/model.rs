@@ -91,15 +91,14 @@ fn fetch_bytes(url: &str, timeout_secs: u64) -> Result<Vec<u8>, String> {
         .map_err(|e| e.to_string())
 }
 
-fn sha256_hex_upper(path: &Path) -> Result<String, String> {
-    let data = fs::read(path).map_err(|e| e.to_string())?;
-    let digest = Sha256::digest(&data);
+fn sha256_hex_upper(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
     let mut text = String::with_capacity(64);
     for byte in digest {
         use std::fmt::Write as _;
         let _ = write!(&mut text, "{byte:02X}");
     }
-    Ok(text)
+    text
 }
 
 fn write_atomic(target: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -121,17 +120,30 @@ fn write_atomic(target: &Path, bytes: &[u8]) -> Result<(), String> {
     })
 }
 
+fn model_candidates(filename: &str, subdir: Option<&str>) -> Vec<PathBuf> {
+    let mut roots = vec![data_dir(), exe_dir()];
+    if let Ok(cwd) = std::env::current_dir() {
+        roots.push(cwd);
+    }
+    roots
+        .into_iter()
+        .map(|root| {
+            let dir = root.join("models");
+            let dir = match subdir {
+                Some(name) => dir.join(name),
+                None => dir,
+            };
+            dir.join(filename)
+        })
+        .collect()
+}
+
 fn silero_candidates(explicit: Option<&Path>) -> Vec<PathBuf> {
     let mut candidates = Vec::new();
     if let Some(path) = explicit {
         candidates.push(path.to_path_buf());
     }
-    let data = data_dir();
-    candidates.push(data.join("models").join(SILERO_MODEL_FILE));
-    candidates.push(exe_dir().join("models").join(SILERO_MODEL_FILE));
-    if let Ok(cwd) = std::env::current_dir() {
-        candidates.push(cwd.join("models").join(SILERO_MODEL_FILE));
-    }
+    candidates.extend(model_candidates(SILERO_MODEL_FILE, None));
     candidates
 }
 
@@ -173,16 +185,10 @@ pub fn ensure_model(explicit: Option<&Path>) -> Result<PathBuf, String> {
 }
 
 pub fn dpdfnet_candidates(model_id: &str) -> Vec<PathBuf> {
-    let mut candidates = Vec::new();
-    if let Some(info) = denoise_model_info(model_id) {
-        let data = data_dir();
-        candidates.push(data.join("models").join("dpdfnet").join(info.file));
-        candidates.push(exe_dir().join("models").join("dpdfnet").join(info.file));
-        if let Ok(cwd) = std::env::current_dir() {
-            candidates.push(cwd.join("models").join("dpdfnet").join(info.file));
-        }
+    match denoise_model_info(model_id) {
+        Some(info) => model_candidates(info.file, Some("dpdfnet")),
+        None => Vec::new(),
     }
-    candidates
 }
 
 pub fn ensure_dpdfnet_model<F: Fn(&str)>(
@@ -222,9 +228,7 @@ pub fn ensure_dpdfnet_model<F: Fn(&str)>(
                     info.size
                 ));
             }
-            let digest = Sha256::digest(&bytes);
-            let hash: String = digest.iter().map(|b| format!("{b:02X}")).collect();
-            if hash != info.sha256 {
+            if sha256_hex_upper(&bytes) != info.sha256 {
                 return Err("Checksum mismatch (SHA-256).".to_string());
             }
             write_atomic(&target, &bytes)
@@ -246,9 +250,4 @@ pub fn ensure_dpdfnet_model<F: Fn(&str)>(
         info.label,
         target.display()
     ))
-}
-
-#[allow(dead_code)]
-pub fn verify_sha256(path: &Path, expected: &str) -> Result<bool, String> {
-    Ok(sha256_hex_upper(path)? == expected.to_uppercase())
 }

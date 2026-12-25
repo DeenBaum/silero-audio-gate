@@ -16,17 +16,11 @@ pub struct SileroVad {
 
 impl SileroVad {
     pub fn new(model_path: &Path) -> Result<Self, String> {
-        let env = onnx::environment()?;
-        let session = Session::builder(&env)
-            .map_err(|e| format!("ONNX session builder failed: {e}"))?
-            .with_intra_threads(1)
-            .map_err(|e| format!("ONNX session option failed: {e}"))?
-            .with_inter_threads(1)
-            .map_err(|e| format!("ONNX session option failed: {e}"))?
-            .with_optimization_level(GraphOptimizationLevel::Level3)
-            .map_err(|e| format!("ONNX session option failed: {e}"))?
-            .commit_from_file(model_path)
-            .map_err(|e| format!("Could not load Silero VAD model {}: {e}", model_path.display()))?;
+        let session = onnx::build_session(
+            model_path,
+            GraphOptimizationLevel::Level3,
+            "Could not load Silero VAD model",
+        )?;
         let mut vad = Self {
             session,
             state: vec![0.0; 2 * 128],
