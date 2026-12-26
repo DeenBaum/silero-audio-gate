@@ -542,9 +542,3 @@ angelehntes Streaming-Frontend, Rust-Crates, Rust-ONNX-Runtime-Binärdateien)
 unterliegen weiterhin ihren eigenen Lizenzen (siehe oben). Die MIT-Lizenz dieses
 Projekts ersetzt diese nicht; bei einer Weitergabe von Binärdateien oder Modellen
 sind die Bedingungen der Drittkomponenten zusätzlich zu beachten.
-
-## Rechtlicher Hinweis
-
-Das Programm verarbeitet und leitet Audioinhalte weiter. Werden Stimmen Dritter
-aufgezeichnet oder weitergegeben, sind die anwendbaren Datenschutz- und
-Medienrechte zu beachten (z. B. Einwilligung der Betroffenen).

@@ -521,9 +521,3 @@ adapted streaming frontend, Rust crates, Rust ONNX Runtime binaries) remain unde
 their own licenses (see above). The MIT license of this project does not replace
 them; when redistributing binaries or models, the terms of the third-party
 components must also be observed.
-
-## Legal notice
-
-The program processes and forwards audio content. If voices of third parties are
-recorded or forwarded, applicable data protection and media laws must be observed
-(e.g. consent of the persons concerned).
