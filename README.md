@@ -8,80 +8,113 @@
   <a href="README.md">English</a> | <a href="README_de.md">Deutsch</a>
 </p>
 
-A Python program with a graphical user interface that captures a selectable audio
-input and forwards it to an output **only when Silero VAD currently detects
-speech**. During silence, the program writes digital silence to the output.
+A Rust program with a graphical user interface (egui/eframe) that captures a
+selectable audio input and forwards it to an output **only when Silero VAD
+currently detects speech**. During silence, the program writes digital silence to
+the output.
 
 The output is typically a **virtual audio cable** (e.g. VB-CABLE). Other programs
 (Zoom, Discord, OBS, games, recording software, …) can then select the cable's
 recording side as a microphone – they hear only speech, not the silence in between.
 
-The repository contains the source code. A prebuilt Windows EXE is **not** checked
-into Git (`dist/` is listed in `.gitignore`); it can be built locally at any time
-using `build_exe.bat`.
+The repository contains the Rust source code. Audio input/output uses `cpal`,
+Silero VAD (and optional DPDFNet noise suppression) run locally through ONNX
+Runtime (`ort`), and resampling uses `rubato`.
 
 > **Note:** This program (code and documentation) was created with AI.
 > The author mainly uses it as an add-on to TeamSpeak 6.
-> So far, the program has been **tested on Windows only**; the Linux instructions
-> have not been verified on a Linux system.
+> The program was originally tested on Windows only; the Rust port builds and
+> passes its tests on Linux, but the Linux audio path has not been verified on a
+> Linux system. The user interface is in English.
 
-## Building the Windows EXE (optional, no Python on the target machine)
+## Legacy Python version
 
-There is **no EXE** in the Git repository. The standalone EXE is built locally
-from the source code:
+`vad_audio_gate.py` is the previous Python/Tkinter implementation. It is kept in
+the repository **for reference only and is not maintained**. It is not used by
+the Rust build. The old Python packaging/helper files (`build_exe.bat`,
+`SileroVADAudioGate.spec`, `start.bat`, `requirements.txt`) and the Python icon
+generator have been removed; if you need them, they remain available in the Git
+history. The Rust version below is the supported version.
 
-1. Double-click `build_exe.bat`. It creates a build environment if necessary,
-   installs PyInstaller, downloads `models/silero_vad.onnx` automatically if the
-   file is missing (see “Downloading the model (Silero VAD)”), and builds
-   `dist\SileroVADAudioGate.exe` using `SileroVADAudioGate.spec`.
-2. The result is located at `dist\SileroVADAudioGate.exe` (local only, not in
-   Git). To publish it, attach the EXE to a GitHub release, for example, rather
-   than placing it in the repository.
+## Requirements
 
-Properties of the EXE built this way:
+- A recent stable Rust toolchain with edition 2024 support (Rust 1.85 or newer)
+  and Cargo.
+- Windows 10/11 (64-bit) or Linux.
+- For the virtual microphone output: a virtual audio cable, e.g. **VB-CABLE**
+  (<https://vb-audio.com/Cable/>) or **VoiceMeeter**
+  (<https://vb-audio.com/Voicemeeter/>). Installing an audio driver usually
+  requires administrator rights and possibly a reboot.
+- On Linux, the usual build dependencies for `cpal`/ALSA and `eframe` (X11/Wayland/
+  OpenGL), for example on Debian/Ubuntu: `build-essential pkg-config
+  libasound2-dev libgl1-mesa-dev libx11-dev libxkbcommon-dev libwayland-dev`.
+  ONNX Runtime binaries are downloaded automatically during the Cargo build by
+  the `ort` crate.
 
-- Just double-click it – **no Python** is required on the target machine.
-- The EXE contains Python, the program components (Tk GUI, `sounddevice` with
-  PortAudio, `onnxruntime`, `soxr`, `numpy`, `pystray`, `Pillow`), the MSVC
-  runtime, the Silero VAD model and the application icon. On startup it extracts
-  itself into a temporary directory (first start about 1–2 s, usually faster
-  afterwards).
-- **No console window** opens (`--windowed`); the EXE carries the application
-  icon from `assets/icon.ico` (window, taskbar and notification area).
-- Minimizing moves the window to the notification area (system tray); the gate
-  keeps running. Clicking the tray icon brings the window back; the tray menu also
-  contains “Disable gate” / “Enable gate” and “Quit”.
-- Autostart at PC startup (optional checkbox): the program starts in the
-  notification area and automatically activates the gate with the last saved
-  settings (see “Autostart and saved settings”).
-- The EXE is not code-signed; Windows SmartScreen may ask on first start
-  (“More info” → “Run anyway”). Some antivirus scanners report false positives for
-  unsigned PyInstaller EXEs – add an exception in that case.
-- The spec file bundles the MSVC runtime DLLs from `C:\Windows\System32` so that
-  onnxruntime starts reliably.
-- Self-test of the EXE (writes a report including bypass, icon, tray and autostart
-  info; exit code 0 = OK):
+> **Why a virtual cable?** Windows does not allow normal programs to create a new
+> audio input (a “microphone”) themselves – that requires an audio driver. The
+> program therefore outputs to the playback side of such a cable; other programs
+> use the recording side as their microphone.
 
-  ```bat
-  dist\SileroVADAudioGate.exe --selftest selftest.txt
-  ```
+## Building and running (Rust)
 
-- GUI/tray test of the EXE (the window appears for 2–3 seconds, minimizes to the
-  tray, is restored, toggles the gate via the tray and closes itself):
+```bash
+cargo build --release
+```
 
-  ```bat
-  dist\SileroVADAudioGate.exe --selftest-gui tray-test.txt
-  ```
+Start the binary:
+
+```bash
+# Linux
+./target/release/silero-audio-gate
+
+# Windows (PowerShell or cmd)
+target\release\silero-audio-gate.exe
+```
+
+Alternatively, build and run in one step:
+
+```bash
+cargo run --release
+```
+
+Command-line option:
+
+- `--autostart`: starts hidden in the notification area (normally used by the
+  autostart entry).
+
+Install VB-CABLE (if not already present) and reboot the PC if necessary before
+using a virtual microphone output.
+
+### Linux virtual microphone (PipeWire/PulseAudio)
+
+Linux does not need VB-CABLE; a virtual microphone can be created with `pactl`
+(PipeWire with PulseAudio compatibility or PulseAudio):
+
+```bash
+pactl load-module module-null-sink sink_name=vadgate sink_properties=device.description=VADGate
+pactl load-module module-remap-source master=vadgate.monitor source_name=vadgate_mic source_properties=device.description="VAD-Gate Mikrofon"
+```
+
+In the program, select `VADGate` as the output; other programs select
+`VAD-Gate Mikrofon` as the microphone. The modules disappear after a reboot and can
+be added to the autostart configuration, for example.
 
 ## Downloading the model (Silero VAD)
 
 The ONNX model (`models/silero_vad.onnx`, about 2.2 MB) is **not in the
-repository** because of `.gitignore`. The source version downloads it
-automatically on first start. **For a PyInstaller build (Windows or Linux), the
-file must be present in the project folder beforehand**, otherwise the build
-fails. On Windows, `build_exe.bat` downloads it automatically if it is missing.
+repository** because of `.gitignore`. The Rust binary checks for the model on
+startup and **automatically downloads it if it is missing**. It looks in the
+data folder (`<data folder>/models/silero_vad.onnx`), next to the executable and
+in the current working directory (`models/silero_vad.onnx`). If no file is found,
+it downloads the model into the data folder's `models/` directory.
 
-Target path (relative to the `silero-audio-gate` project folder):
+The data folder defaults to the directory containing the executable (when
+running via `cargo run --release`, that is `target/release/`). It can be
+redirected with the environment variable `SILERO_VAD_AUDIO_GATE_DATA_DIR`.
+
+You can also place the file manually in the project folder before starting; the
+working-directory lookup will find it:
 
 ```text
 silero-audio-gate/
@@ -122,119 +155,23 @@ sha256sum models/silero_vad.onnx
 Expected SHA-256:
 `F6F4407B41E05E277E7F5CFD9B9AE957B1DFE763C6076A934734C0B448E09B31`
 
-## Requirements (source version)
-
-- Windows 10/11 (64-bit)
-- For the EXE built with `build_exe.bat` on the target machine: no Python, only a
-  virtual audio cable (see below).
-- To run via Python: Python 3.10 or newer; the python.org installer already
-  includes `tkinter`.
-- For the virtual microphone output: a virtual audio cable, e.g. **VB-CABLE**
-  (<https://vb-audio.com/Cable/>) or **VoiceMeeter**
-  (<https://vb-audio.com/Voicemeeter/>). Installing an audio driver usually
-  requires administrator rights and possibly a reboot.
-
-> **Why a virtual cable?** Windows does not allow normal programs to create a new
-> audio input (a “microphone”) themselves – that requires an audio driver. The
-> program therefore outputs to the playback side of such a cable; other programs
-> use the recording side as their microphone.
-
-## Installation and start (source version)
-
-1. Install VB-CABLE (if not already present) and reboot the PC if necessary.
-2. Double-click `start.bat`. On first start, a local Python environment is created
-   and the dependencies are installed. If `models/silero_vad.onnx` is missing, the
-   program downloads it automatically on first start (or download it manually
-   beforehand, see “Downloading the model (Silero VAD)”).
-3. Alternatively, manually in this folder:
-
-   ```bat
-   py -3 -m venv .venv
-   .venv\Scripts\python.exe -m pip install -r requirements.txt
-   .venv\Scripts\python.exe vad_audio_gate.py
-   ```
-
-## Linux (source and build with `python -m venv`)
-
-An EXE built on Windows does not run on Linux (and the repository does not contain
-an EXE anyway). The source version is prepared for Linux; however, the audio engine
-has only been tested on Windows so far, so the following Linux steps are based on
-documentation and have not been verified on a Linux system.
-
-### System packages (Debian/Ubuntu example)
-
-```bash
-sudo apt update
-sudo apt install python3 python3-venv python3-tk libportaudio2
-# optional, if the tray icon does not appear (AppIndicator):
-sudo apt install python3-gi gir1.2-ayatanaappindicator3-0.1
-```
-
-On Fedora the packages are named `python3`, `python3-tkinter`, `portaudio`, for
-example; on Arch `python`, `tk`, `portaudio`. For a PyInstaller build, the package
-containing the Python shared library may also be required (`python3-dev` on
-Debian/Ubuntu).
-
-### Virtual environment with `python -m venv`
-
-```bash
-cd silero-audio-gate
-python -m venv .venv            # use python3 instead of python if needed
-source .venv/bin/activate
-python -m pip install --upgrade pip
-python -m pip install -r requirements.txt
-# provide the model (the app would also download it automatically on first start):
-mkdir -p models
-curl -L -o models/silero_vad.onnx https://raw.githubusercontent.com/snakers4/silero-vad/57053ec6ef95ab4704d380e3ff5b98c2f093586c/src/silero_vad/data/silero_vad.onnx
-python vad_audio_gate.py
-```
-
-On Linux, `python-xlib` (tray icon under X11) is installed automatically via
-`requirements.txt`. Depending on the desktop/panel (e.g. GNOME/Wayland), the tray
-icon may not be available; the program then runs without a tray icon and minimizes
-normally to the taskbar.
-
-### Optional: build a single-file binary with PyInstaller
-
-**Before building**, `models/silero_vad.onnx` must be present (see “Downloading the
-model (Silero VAD)”), for example:
-
-```bash
-mkdir -p models
-curl -L -o models/silero_vad.onnx https://raw.githubusercontent.com/snakers4/silero-vad/57053ec6ef95ab4704d380e3ff5b98c2f093586c/src/silero_vad/data/silero_vad.onnx
-python -m pip install pyinstaller
-python -m PyInstaller --noconfirm --clean SileroVADAudioGate.spec
-./dist/SileroVADAudioGate
-```
-
-On Linux this produces an executable ELF file `dist/SileroVADAudioGate` (without
-`.exe`). A Windows `.exe` can only be built on Windows (PyInstaller does not
-cross-compile). The application icon is embedded into the EXE from
-`assets/icon.ico` on Windows; on Linux the window uses `assets/icon.png`.
-
-### Virtual microphone on Linux (PipeWire/PulseAudio)
-
-Linux does not need VB-CABLE; a virtual microphone can be created with `pactl`
-(PipeWire with PulseAudio compatibility or PulseAudio):
-
-```bash
-pactl load-module module-null-sink sink_name=vadgate sink_properties=device.description=VADGate
-pactl load-module module-remap-source master=vadgate.monitor source_name=vadgate_mic source_properties=device.description="VAD-Gate Mikrofon"
-```
-
-In the program, select `VADGate` as the output; other programs select
-`VAD-Gate Mikrofon` as the microphone. The modules disappear after a reboot and can
-be added to the autostart configuration, for example.
-
 ## Usage with VB-CABLE
 
 1. Start the program.
-2. **Input (recording source):** select a microphone, line-in or any other recording
-   source.
-3. **Output (for other programs):** select `CABLE Input (VB-Audio Virtual Cable)`.
-   The program detects VB-CABLE and selects it automatically as the preferred output.
-4. Click **Start**. The status badge switches to `● SPEECH` (green) when speech is
-   detected, otherwise `● SILENCE` (grey).
+2. **Audio devices → Input (recording source):** select a microphone, line-in or
+   any other recording source.
+3. **Audio devices → Output (for other programs):** select
+   `CABLE Input (VB-Audio Virtual Cable)`. The program detects VB-CABLE and selects
+   it automatically as the preferred output. The **Refresh** button re-enumerates
+   the available devices.
+4. Click **Start**. The **Live monitor** card shows a colored dot and a status
+   label:
+   - `SPEECH` (green) when speech is detected,
+   - `SILENCE` (grey) otherwise,
+   - `PASSTHROUGH` (blue) when the gate is disabled,
+   - `OFF` (grey) while stopped.
+   The same card displays the current speech probability with a meter (including a
+   threshold marker) and an input level meter.
 5. In the target program, select `CABLE Output (VB-Audio Virtual Cable)` as the
    microphone/input. Alternatively, set `CABLE Output` as the default device in
    Windows under *Settings → System → Sound → Input*.
@@ -253,70 +190,62 @@ program is running:
 
 - The input is then forwarded to the output continuously without speech detection
   (bypass, including silence and without pre-roll/hangover).
-- The status badge switches to `● PASSTHROUGH` (blue); speech probability and
+- The status indicator switches to `PASSTHROUGH` (blue); speech probability and
   input level are still displayed.
 - The button then reads **Enable gate**; clicking it enables the gate again.
-- The setting persists across stop/start. If the gate is disabled before starting,
-  the program starts directly in bypass mode.
+- The setting persists across stop/start and restarts. If the gate is disabled
+  before starting, the program starts directly in bypass mode. In autostart mode
+  the gate is always active (bypass is turned off).
 
-### Minimizing to the notification area (tray)
+### Notification area (tray)
 
-- **Minimizing** moves the window to the notification area (Windows: taskbar
-  notification area/system tray); the gate keeps running.
-- Clicking the icon (or **“Show window”** in the tray menu) brings the window
-  back.
-- The tray menu also offers **“Disable gate” / “Enable gate”** and
-  **"Quit"**.
+- The program creates a tray icon when the desktop supports it. The tray menu
+  offers **“Show window”**, **“Disable gate” / “Enable gate”** and **“Quit”**.
+- Clicking the tray icon also brings the window back to the front.
+- Minimizing keeps the window in the taskbar and the gate keeps running.
 - Closing via the **X** exits the program completely (including stopping the gate).
-- The application icon is generated with `tools/make_icon.py` and included as
-  `assets/icon.ico` (Windows) and `assets/icon.png` (tray, Linux).
-- The ICO file contains sizes 16–256 px as BMP/DIB entries (not PNG-compressed),
-  because Tk on Windows cannot read PNG entries in ICO files correctly and would
-  otherwise use the smallest image for the taskbar. In addition, the program sets
-  the window icons itself on Windows at DPI-appropriate sizes (e.g. 48 px at 150 %
-  scaling) so that the taskbar, title bar and Alt+Tab are displayed sharply.
+- The application icon is embedded from `assets/icon.png` (window and tray).
 - On Linux, the tray icon depends on the desktop/panel; without tray support the
-  window minimizes normally to the taskbar.
+  program runs without a tray icon.
 
 ### Autostart and saved settings
 
-In the **VAD settings** section there is a checkbox:
+In the **VAD settings** card there is a checkbox:
 **"Start automatically when the PC starts (in the notification area; the gate is activated automatically)"**.
 
-- **Enable:** the program starts automatically on the next login – without a
-  console window, directly in the notification area (tray). The gate starts
-  **automatically** with the last saved settings; VAD control is always active in
-  this case (no bypass).
+- **Enable:** the program starts automatically on the next login – directly in the
+  notification area (tray). The gate starts **automatically** with the last saved
+  settings; VAD control is always active in this case (no bypass).
 - **Disable:** the autostart entry is removed again.
 - **Windows:** entry `SileroVADAudioGate` under
   `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` (no administrator required).
-  The entry points to the EXE (or to `pythonw.exe` + `vad_audio_gate.py` when
-  starting via Python) with the argument `--autostart`. If the EXE or folder is
-  moved, toggle the autostart checkbox off and on again so the entry points to the
-  new path.
+  The entry points to the built executable with the argument `--autostart`. If the
+  executable or folder is moved, toggle the autostart checkbox off and on again so
+  the entry points to the new path.
 - **Linux:** `~/.config/autostart/silero-vad-audio-gate.desktop` is created or
-  removed.
+  removed, with `Exec=<path to executable> --autostart`.
 
 **Saved settings:** input device, output device, speech threshold, pre-roll,
-hangover and the bypass state (“Disable gate”) are saved on every change and
-on exit:
+hangover, the bypass state (“Disable gate”), and the noise suppression settings
+are saved on every change and on exit in `config.json` inside the data folder:
 
-- Windows: `%LOCALAPPDATA%\SileroVADAudioGate\config.json`
-- Linux: `~/.local/share/SileroVADAudioGate/config.json`
+- Default: next to the executable (for a `cargo run --release` build:
+  `target/release/config.json`).
+- Override: set `SILERO_VAD_AUDIO_GATE_DATA_DIR` to the desired directory
+  (configuration and downloaded models/fallback live there).
 
 On a normal start these values are loaded again (including the bypass state); on
-autostart the gate is additionally started automatically. If a saved device is
-missing during autostart (e.g. a USB microphone is not ready yet), the program
-retries starting for a few seconds and then shows the window with an error
-message. On Windows, autostart can also be viewed/disabled in Task Manager under
-“Startup apps”. For tests/portable use, the data folder (configuration and model
-fallback) can be redirected via the environment variable
-`SILERO_VAD_AUDIO_GATE_DATA_DIR`.
+autostart the gate is additionally started automatically. If the model is still
+being prepared or a saved device is missing during autostart (e.g. a USB
+microphone is not ready yet), the program retries for a few seconds. On Windows,
+autostart can also be viewed/disabled in Task Manager under “Startup apps”. The
+configuration file format is compatible with the legacy Python version.
 
 ### Alternatives to VB-CABLE
 
 The program works with any virtual audio cable that appears in Windows as a
-playback/recording pair. The output list is not tied to VB-CABLE.
+playback/recording pair. The output list is not tied to VB-CABLE; the program
+prefers VB-CABLE, then UnitraMic, then VoiceMeeter inputs.
 
 - **UnitraMic** (open source, MIT, Microsoft attestation-signed):
   <https://github.com/unitra-ai/Unitra.Mic.Driver/releases> – provides
@@ -328,8 +257,7 @@ playback/recording pair. The output list is not tied to VB-CABLE.
 - **VoiceMeeter** (if installed): the selected input (e.g. `Voicemeeter Input` /
   `Voicemeeter AUX Input`) must be routed to a bus (A1–A5 or B1–B3) in VoiceMeeter.
   Other programs then select the corresponding `Voicemeeter Out …` input as the
-  microphone. The program prefers `Voicemeeter … Input` automatically when no other
-  virtual cable is found.
+  microphone.
 
 Without an installed virtual audio driver, Windows cannot provide a new microphone
 for other programs; in that case the output can only go to a normal playback
@@ -376,8 +304,8 @@ Input ──► 10 ms blocks ──► optional DPDFNet noise suppression (mono,
     stereo; for mono output, the channels are averaged. With noise suppression
     enabled, the mono-denoised signal is placed on all output channels.
   - **Sample rate:** if input and output rates differ (e.g. webcam 16 kHz → cable
-    48 kHz), the output is resampled with `soxr` in high quality. At equal rates,
-    no resampling takes place.
+    48 kHz), the output is resampled with `rubato` (high-quality sinc) in high
+    quality. At equal rates, no resampling takes place.
 - Everything runs locally and offline (once the models are available). No audio
   data is stored or transmitted.
 
@@ -399,24 +327,24 @@ is a separate switch: **“Disable gate”** does not turn it off.
 | `DPDFNet-8 (16 kHz)` | `dpdfnet8` | 16 kHz | ~14.5 MB | Highest-quality 16 kHz model |
 
 - **Download:** the models are **not** part of the repository (see `.gitignore`).
-  When noise suppression is enabled for the first time, the selected model is
-  downloaded automatically to
-  `%LOCALAPPDATA%\SileroVADAudioGate\models\dpdfnet\` (Linux:
-  `~/.local/share/SileroVADAudioGate/models/dpdfnet/`) and verified (file size and
-  SHA-256). Manual download: `https://huggingface.co/Ceva-IP/DPDFNet/resolve/main/onnx/<file>.onnx`
-  (e.g. `dpdfnet2_48khz_hr.onnx`) into that folder.
+  When noise suppression is started for the first time, the selected model is
+  downloaded automatically to `<data folder>/models/dpdfnet/` (default: `models/dpdfnet/`
+  next to the executable) and verified (file size and SHA-256), with up to three
+  attempts. Manual download: `https://huggingface.co/Ceva-IP/DPDFNet/resolve/main/onnx/<file>.onnx`
+  (e.g. `dpdfnet2_48khz_hr.onnx`) into that folder (or into `models/dpdfnet/` in
+  the project folder, which is also checked).
 - **Sample rates:** the 48 kHz HR models process full-band audio directly. The
   16 kHz models resample the input to 16 kHz and back, so frequencies above 8 kHz
   are not present in the output (fine for voice chat, not full-band).
 - **Latency:** the streaming frontend adds about **40 ms** (20 ms window + hop).
   This is added to the gate latency while noise suppression is enabled.
-- **CPU:** measured on this machine (single core, 48 kHz, one stream): DPDFNet-2
-  48 kHz ≈ 0.15× real time (≈ 15 % of one core), DPDFNet-8 48 kHz ≈ 0.38×,
-  DPDFNet-4 16 kHz ≈ 0.17×. If audio drops out, choose a smaller model.
+- **CPU:** reference values for one core at 48 kHz with one stream: DPDFNet-2
+  48 kHz ≈ 0.15× real time, DPDFNet-8 48 kHz ≈ 0.38×, DPDFNet-4 16 kHz ≈ 0.17×.
+  If audio drops out, choose a smaller model.
 - **Mono:** DPDFNet processes one channel; stereo input is downmixed to mono and
   the denoised mono signal is written to all output channels.
 - The model and variant can only be changed while the program is stopped (like
-  the other settings).
+  the other VAD settings).
 
 ## Settings
 
@@ -428,7 +356,8 @@ is a separate switch: **“Disable gate”** does not turn it off.
 | Noise suppression | off | Enables DPDFNet noise suppression before the VAD/gate (independent of “Disable gate”). |
 | Noise suppression model | DPDFNet-2 (48 kHz) | DPDFNet variant (see table above); downloaded automatically if missing. |
 
-The settings can only be changed while the program is stopped.
+Device and VAD/noise settings can only be changed while the program is stopped.
+The autostart checkbox can be changed at any time.
 
 ## Understanding and reducing latency
 
@@ -439,7 +368,7 @@ Windows 11, 48 kHz, VB-CABLE with default settings:
 |---|---|---|
 | DPDFNet noise suppression (optional) | about 0.04 s (20 ms window + hop) | disable noise suppression if not needed |
 | VAD gate incl. adaptive pre-roll | about 0.08–0.12 s (with pre-roll max. 250 ms; without pre-roll about 0.06 s) | lower “Pre-roll max.” (e.g. 80–100 ms) |
-| WASAPI streams (input + output, shared mode) | about 2 × 22 ms | little; `latency='low'` is already the minimum here |
+| Shared-mode audio streams (input + output) | about 2 × 20–25 ms | little; buffer size is chosen automatically |
 | VB-CABLE (default latency 7168 samples) | about 0.10–0.15 s | lower in the VB-CABLE Control Panel (biggest gain) |
 | Target program (capture buffer, jitter buffer, noise suppression/AGC) | about 0.02–0.3 s or more depending on the app | use smaller buffers in the target app, disable effects for testing |
 
@@ -471,10 +400,11 @@ takes place.
 
 ## Troubleshooting
 
-- **“Unsupported sample rate” / “Invalid sample rate”:** Some devices only support
-  certain rates in WASAPI shared mode (e.g. a webcam only 16 kHz). The program
-  automatically selects a suitable rate; if that fails, set a supported format for
-  the device in the Windows sound settings or choose another device.
+- **“The device does not support 32-bit float audio streams in shared mode” /
+  “No supported sample rate was found”:** Some devices only support certain
+  formats/rates in shared mode. The program automatically tries suitable channels
+  and rates; if that fails, set a supported format for the device in the Windows
+  sound settings or choose another device.
 - **No input level reading:** In *Windows Settings → Privacy → Microphone*, allow
   access for desktop apps; check the level; if necessary disable “Exclusive mode”
   in the device properties. With headsets, sometimes select the correct microphone
@@ -494,17 +424,17 @@ takes place.
 - **Crackling or dropouts:** Bluetooth headsets in “hands-free” mode often have low
   quality; use USB/analog devices or 48 kHz devices. With Voicemeeter, check that it
   is running and the bus is routed.
-- **Message “An audio stream ended unexpectedly” (audio stream ended
-  unexpectedly):** The device was disconnected or taken over by another program in
-  exclusive mode. Start again.
+- **Audio stream error / “Stopped due to an audio error”:** The device was
+  disconnected or taken over by another program in exclusive mode. Check the error
+  message and start again.
 - **No virtual cable in the output list:** The program also works with normal
   outputs (e.g. speakers). To provide a microphone for other programs, install
-  VB-CABLE and then click “Refresh devices” (refresh devices).
+  VB-CABLE and then click **Refresh** (refresh devices).
 - **Noise suppression model cannot be downloaded:** Check the internet connection
   or download the ONNX file manually from
   `https://huggingface.co/Ceva-IP/DPDFNet/resolve/main/onnx/<file>.onnx` and place
-  it in `%LOCALAPPDATA%\SileroVADAudioGate\models\dpdfnet\` (the exact path is
-  shown in the error message).
+  it in `<data folder>/models/dpdfnet/` (the exact path is shown in the error
+  message).
 - **Dropouts / high CPU with noise suppression:** Choose `DPDFNet-2 (48 kHz)` or
   `DPDFNet Baseline (16 kHz)` instead of `DPDFNet-8`; DPDFNet-8 needs about 2.5×
   the CPU of DPDFNet-2 at 48 kHz.
@@ -517,52 +447,60 @@ takes place.
 
 | File | Purpose |
 |---|---|
-| `dist\SileroVADAudioGate.exe` | Build output (not in Git, see `.gitignore`) – standalone Windows EXE, created with `build_exe.bat` |
-| `vad_audio_gate.py` | Program (GUI + audio engine), also the source for the EXE |
-| `SileroVADAudioGate.spec` | PyInstaller spec (model, icons, DLLs, excludes) |
-| `build_exe.bat` | Builds the Windows EXE (`dist\SileroVADAudioGate.exe`); downloads missing model automatically |
-| `requirements.txt` | Python packages: `sounddevice`, `numpy`, `onnxruntime`, `soxr`, `pystray`, `Pillow` (Linux: `python-xlib`) |
-| `start.bat` | Starts the source version on Windows; creates a Python environment if needed |
-| `assets\icon.ico`, `assets\icon.png` | Application icon for EXE/window/taskbar and tray/Linux |
-| `tools\make_icon.py` | Regenerates the icon files (requires Pillow) |
-| `models/silero_vad.onnx` | Silero VAD model (v6.3, ONNX) – **not in Git** (see `.gitignore`); download before building or let the app fetch it automatically (see “Downloading the model”) |
-| `third_party\dpdfnet\LICENSE` | Apache-2.0 license of DPDFNet / dpdfnet (noise suppression) |
-| `%LOCALAPPDATA%\SileroVADAudioGate\models\dpdfnet\*.onnx` | DPDFNet noise suppression models – **not in Git**; downloaded automatically on first use of a variant |
+| `Cargo.toml`, `Cargo.lock` | Rust package manifest and locked dependency versions |
+| `src/main.rs` | Entry point, window setup, `--autostart` flag |
+| `src/app.rs` | egui user interface and application state |
+| `src/audio.rs` | `cpal` device enumeration and audio streams |
+| `src/gate.rs` | Gate logic, pre-roll/hangover and audio processing pipeline |
+| `src/vad.rs`, `src/onnx.rs` | Silero VAD inference via ONNX Runtime (`ort`) |
+| `src/denoise.rs` | Optional DPDFNet noise suppression frontend |
+| `src/resample.rs` | Streaming resampler (`rubato`) |
+| `src/model.rs` | Model discovery, download and verification |
+| `src/config.rs` | Settings persistence (`config.json`) |
+| `src/tray.rs`, `src/autostart.rs` | Tray icon and autostart integration |
+| `assets/icon.png`, `assets/icon.ico` | Application icons (Rust embeds `icon.png` in window and tray) |
+| `.cargo/config.toml` | Local build-machine `pkg-config` shim; can be removed on systems with a real `pkg-config` |
+| `vad_audio_gate.py` | Legacy Python version (reference only, not maintained) |
+| `models/silero_vad.onnx` | Silero VAD model (v6.3, ONNX) – **not in Git** (see `.gitignore`); downloaded automatically by the Rust binary if missing (see “Downloading the model”) |
+| `<data folder>/models/dpdfnet/*.onnx` | DPDFNet noise suppression models – **not in Git**; downloaded automatically on first use of a variant |
 | `README.md`, `README_de.md` | English and German documentation |
 | `LICENSE` | MIT license for this project |
-| `.gitignore` | Ignores virtual environments, caches and build outputs (`dist/`, `build/`), among other things |
+| `.gitignore` | Ignores build outputs, caches, logs and model files |
 
 ## Origin and licenses
 
 - **Silero VAD** – <https://github.com/snakers4/silero-vad>, MIT license.
   The ONNX model comes from this repository (`src/silero_vad/data/silero_vad.onnx`,
   commit `57053ec…`, v6.3) and is not in Git (see “Downloading the model (Silero
-  VAD)”). If the file is missing, the program downloads it from there on startup;
-  for a build it must be present at `models/silero_vad.onnx` beforehand.
+  VAD)”). If the file is missing, the Rust binary downloads it on startup.
 - **DPDFNet** (noise suppression) – <https://github.com/ceva-ip/DPDFNet>,
   models on <https://huggingface.co/Ceva-IP/DPDFNet>, **Apache-2.0** (Ceva-IP).
   The ONNX models are not in Git; they are downloaded on demand. The streaming
-  STFT frontend in `vad_audio_gate.py` (`DPDFNetDenoiser`) is adapted from the
-  `dpdfnet` Python package 0.6.0 (Apache-2.0); the license text is in
-  [`third_party/dpdfnet/LICENSE`](third_party/dpdfnet/LICENSE).
-- `sounddevice` (MIT), `numpy` (BSD-3-Clause), `onnxruntime` (MIT),
-  `soxr` (LGPL-2.1-or-later), `pystray` (LGPL-3.0), `Pillow` (MIT-CMU),
-  `python-xlib` (LGPL-2.1, Linux only) – their respective licenses apply.
-- The application icon was created for this project with `tools/make_icon.py`.
+  STFT frontend in `src/denoise.rs` follows the `DPDFNetDenoiser` implementation
+  from the `dpdfnet` Python package 0.6.0 (Apache-2.0).
+- Rust crates used by the port (among others `eframe`/`egui`, `cpal`, `ort`,
+  `rubato`, `rustfft`, `ureq`, `sha2`, `serde`/`serde_json`, `image`,
+  `tray-icon`, `crossbeam-channel`/`crossbeam-queue`) are used under their
+  respective licenses; see `Cargo.lock` and the crates' license metadata.
+- The legacy Python version used `sounddevice` (MIT), `numpy` (BSD-3-Clause),
+  `onnxruntime` (MIT), `soxr` (LGPL-2.1-or-later), `pystray` (LGPL-3.0),
+  `Pillow` (MIT-CMU) and `python-xlib` (LGPL-2.1, Linux only); their respective
+  licenses apply if the legacy script is run.
+- The application icon assets `assets/icon.png` and `assets/icon.ico` belong to
+  this project.
 
 ## License
 
-The project's own source code, documentation and project assets (including
-`vad_audio_gate.py`, `tools/make_icon.py`, `assets/icon.*`, `README.md`,
-`README_de.md`, `SileroVADAudioGate.spec`) are released under the **MIT License** –
-see [`LICENSE`](LICENSE).
+The project's own source code, documentation and project assets (including the
+Rust source under `src/`, `assets/icon.*`, `README.md`, `README_de.md` and the
+legacy `vad_audio_gate.py`) are released under the **MIT License** – see
+[`LICENSE`](LICENSE).
 
-The third-party components used or bundled in an EXE built with `build_exe.bat`
-(Silero VAD model, DPDFNet models and adapted streaming frontend, `sounddevice`,
-`numpy`, `onnxruntime`, `soxr`, `pystray`, `Pillow`, `python-xlib`, PyInstaller
-runtime) remain under their own licenses (see above). The MIT license of this
-project does not replace them; when redistributing the EXE, the terms of the
-third-party components must also be observed.
+The third-party components and models (Silero VAD model, DPDFNet models and
+adapted streaming frontend, Rust crates, Rust ONNX Runtime binaries) remain under
+their own licenses (see above). The MIT license of this project does not replace
+them; when redistributing binaries or models, the terms of the third-party
+components must also be observed.
 
 ## Legal notice
 
