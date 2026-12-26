@@ -1,6 +1,6 @@
 use sha2::{Digest, Sha256};
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
@@ -15,6 +15,25 @@ pub const SILERO_MODEL_FILE: &str = "silero_vad.onnx";
 pub const SILERO_MIN_SIZE: u64 = 100_000;
 
 pub const DPDFNET_MODEL_URL: &str = "https://huggingface.co/Ceva-IP/DPDFNet/resolve/main/onnx/{filename}";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DownloadPhase {
+    Connecting,
+    Downloading,
+    Verifying,
+    Retrying,
+}
+
+#[derive(Debug, Clone)]
+pub struct DownloadEvent {
+    pub label: String,
+    pub phase: DownloadPhase,
+    pub downloaded: u64,
+    pub total: Option<u64>,
+    pub attempt: u32,
+    pub max_attempts: u32,
+    pub detail: Option<String>,
+}
 
 pub struct DenoiseModelInfo {
     pub id: &'static str,
@@ -73,7 +92,35 @@ pub fn denoise_model_info(id: &str) -> Option<&'static DenoiseModelInfo> {
     DENOISE_MODELS.iter().find(|m| m.id == id)
 }
 
-fn fetch_bytes(url: &str, timeout_secs: u64) -> Result<Vec<u8>, String> {
+fn digest_hex_upper(digest: &[u8]) -> String {
+    let mut text = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut text, "{byte:02X}");
+    }
+    text
+}
+
+fn download_to_file(
+    url: &str,
+    timeout_secs: u64,
+    target: &Path,
+    label: &str,
+    attempt: u32,
+    max_attempts: u32,
+    known_total: Option<u64>,
+    on_progress: &mut dyn FnMut(DownloadEvent),
+    validate: impl FnOnce(u64, &str) -> Result<(), String>,
+) -> Result<(), String> {
+    on_progress(DownloadEvent {
+        label: label.to_string(),
+        phase: DownloadPhase::Connecting,
+        downloaded: 0,
+        total: known_total,
+        attempt,
+        max_attempts,
+        detail: None,
+    });
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(timeout_secs)))
         .build()
@@ -83,25 +130,17 @@ fn fetch_bytes(url: &str, timeout_secs: u64) -> Result<Vec<u8>, String> {
         .header("User-Agent", format!("{APP_NAME}/1.0"))
         .call()
         .map_err(|e| e.to_string())?;
-    response
-        .body_mut()
-        .with_config()
-        .limit(64 * 1024 * 1024)
-        .read_to_vec()
-        .map_err(|e| e.to_string())
-}
+    let total = response.body().content_length().or(known_total);
+    on_progress(DownloadEvent {
+        label: label.to_string(),
+        phase: DownloadPhase::Downloading,
+        downloaded: 0,
+        total,
+        attempt,
+        max_attempts,
+        detail: None,
+    });
 
-fn sha256_hex_upper(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    let mut text = String::with_capacity(64);
-    for byte in digest {
-        use std::fmt::Write as _;
-        let _ = write!(&mut text, "{byte:02X}");
-    }
-    text
-}
-
-fn write_atomic(target: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
@@ -109,15 +148,56 @@ fn write_atomic(target: &Path, bytes: &[u8]) -> Result<(), String> {
         "{}.download",
         target.file_name().and_then(|n| n.to_str()).unwrap_or("model")
     ));
-    {
+
+    let result = (|| -> Result<(), String> {
         let mut file = fs::File::create(&tmp).map_err(|e| e.to_string())?;
-        file.write_all(bytes).map_err(|e| e.to_string())?;
+        let mut reader = response
+            .body_mut()
+            .with_config()
+            .limit(64 * 1024 * 1024)
+            .reader();
+        let mut hasher = Sha256::new();
+        let mut downloaded = 0u64;
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = reader.read(&mut buf).map_err(|e| e.to_string())?;
+            if n == 0 {
+                break;
+            }
+            file.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+            hasher.update(&buf[..n]);
+            downloaded += n as u64;
+            on_progress(DownloadEvent {
+                label: label.to_string(),
+                phase: DownloadPhase::Downloading,
+                downloaded,
+                total,
+                attempt,
+                max_attempts,
+                detail: None,
+            });
+        }
         file.flush().map_err(|e| e.to_string())?;
-    }
-    fs::rename(&tmp, target).map_err(|e| {
+        drop(file);
+
+        on_progress(DownloadEvent {
+            label: label.to_string(),
+            phase: DownloadPhase::Verifying,
+            downloaded,
+            total,
+            attempt,
+            max_attempts,
+            detail: None,
+        });
+        let digest = hasher.finalize();
+        validate(downloaded, &digest_hex_upper(&digest[..]))?;
+        fs::rename(&tmp, target).map_err(|e| e.to_string())
+    })();
+
+    if result.is_err() {
         let _ = fs::remove_file(&tmp);
-        e.to_string()
-    })
+    }
+    result
 }
 
 fn model_candidates(filename: &str, subdir: Option<&str>) -> Vec<PathBuf> {
@@ -147,9 +227,11 @@ fn silero_candidates(explicit: Option<&Path>) -> Vec<PathBuf> {
     candidates
 }
 
-/// Finds the Silero VAD ONNX model or downloads it (same URLs/size check as the
-/// Python version).
-pub fn ensure_model(explicit: Option<&Path>) -> Result<PathBuf, String> {
+/// Finds the Silero VAD ONNX model or downloads it.
+pub fn ensure_model(
+    explicit: Option<&Path>,
+    on_progress: &mut dyn FnMut(DownloadEvent),
+) -> Result<PathBuf, String> {
     for candidate in silero_candidates(explicit) {
         if let Ok(meta) = fs::metadata(&candidate)
             && meta.is_file()
@@ -160,19 +242,44 @@ pub fn ensure_model(explicit: Option<&Path>) -> Result<PathBuf, String> {
     }
 
     let target = data_dir().join("models").join(SILERO_MODEL_FILE);
+    let label = "Silero VAD model";
+    let max_attempts = SILERO_MODEL_URLS.len() as u32;
     let mut last_error = String::from("no download attempted");
-    for url in SILERO_MODEL_URLS {
-        match fetch_bytes(url, 60) {
-            Ok(bytes) if bytes.len() as u64 >= SILERO_MIN_SIZE => {
-                match write_atomic(&target, &bytes) {
-                    Ok(()) => return Ok(target),
-                    Err(err) => last_error = err,
+    for (idx, url) in SILERO_MODEL_URLS.iter().enumerate() {
+        let attempt = idx as u32 + 1;
+        let result = download_to_file(
+            url,
+            60,
+            &target,
+            label,
+            attempt,
+            max_attempts,
+            None,
+            on_progress,
+            |size, _sha256| {
+                if size >= SILERO_MIN_SIZE {
+                    Ok(())
+                } else {
+                    Err(format!("Downloaded file is too small ({size} bytes)."))
+                }
+            },
+        );
+        match result {
+            Ok(()) => return Ok(target),
+            Err(err) => {
+                last_error = err;
+                if attempt < max_attempts {
+                    on_progress(DownloadEvent {
+                        label: label.to_string(),
+                        phase: DownloadPhase::Retrying,
+                        downloaded: 0,
+                        total: None,
+                        attempt: attempt + 1,
+                        max_attempts,
+                        detail: Some(last_error.clone()),
+                    });
                 }
             }
-            Ok(bytes) => {
-                last_error = format!("Downloaded file is too small ({} bytes).", bytes.len());
-            }
-            Err(err) => last_error = err,
         }
     }
     Err(format!(
@@ -191,20 +298,25 @@ pub fn dpdfnet_candidates(model_id: &str) -> Vec<PathBuf> {
     }
 }
 
-pub fn ensure_dpdfnet_model<F: Fn(&str)>(
+pub fn find_dpdfnet_model(model_id: &str) -> Option<PathBuf> {
+    let info = denoise_model_info(model_id)?;
+    dpdfnet_candidates(model_id).into_iter().find(|candidate| {
+        matches!(
+            fs::metadata(candidate),
+            Ok(meta) if meta.is_file() && meta.len() == info.size
+        )
+    })
+}
+
+pub fn ensure_dpdfnet_model(
     model_id: &str,
-    status: Option<F>,
+    on_progress: &mut dyn FnMut(DownloadEvent),
 ) -> Result<PathBuf, String> {
     let Some(info) = denoise_model_info(model_id) else {
         return Err(format!("Unknown DPDFNet model: {model_id}"));
     };
-    for candidate in dpdfnet_candidates(model_id) {
-        if let Ok(meta) = fs::metadata(&candidate)
-            && meta.is_file()
-            && meta.len() == info.size
-        {
-            return Ok(candidate);
-        }
+    if let Some(path) = find_dpdfnet_model(model_id) {
+        return Ok(path);
     }
 
     let target = data_dir()
@@ -212,32 +324,46 @@ pub fn ensure_dpdfnet_model<F: Fn(&str)>(
         .join("dpdfnet")
         .join(info.file);
     let url = DPDFNET_MODEL_URL.replace("{filename}", info.file);
-    if let Some(cb) = status.as_ref() {
-        cb(&format!(
-            "Downloading noise suppression model {} ...",
-            info.label
-        ));
-    }
+    let label = format!("Noise suppression model {}", info.label);
+    let max_attempts = 3;
     let mut last_error = String::from("no download attempted");
-    for attempt in 1..=3 {
-        let result = fetch_bytes(&url, 180).and_then(|bytes| {
-            if bytes.len() as u64 != info.size {
-                return Err(format!(
-                    "Unexpected file size ({} instead of {} bytes).",
-                    bytes.len(),
-                    info.size
-                ));
-            }
-            if sha256_hex_upper(&bytes) != info.sha256 {
-                return Err("Checksum mismatch (SHA-256).".to_string());
-            }
-            write_atomic(&target, &bytes)
-        });
+    for attempt in 1..=max_attempts {
+        let result = download_to_file(
+            &url,
+            180,
+            &target,
+            &label,
+            attempt,
+            max_attempts,
+            Some(info.size),
+            on_progress,
+            |size, sha256| {
+                if size != info.size {
+                    return Err(format!(
+                        "Unexpected file size ({size} instead of {} bytes).",
+                        info.size
+                    ));
+                }
+                if sha256 != info.sha256 {
+                    return Err("Checksum mismatch (SHA-256).".to_string());
+                }
+                Ok(())
+            },
+        );
         match result {
             Ok(()) => return Ok(target),
             Err(err) => {
                 last_error = err;
-                if attempt < 3 {
+                if attempt < max_attempts {
+                    on_progress(DownloadEvent {
+                        label: label.clone(),
+                        phase: DownloadPhase::Retrying,
+                        downloaded: 0,
+                        total: Some(info.size),
+                        attempt: attempt + 1,
+                        max_attempts,
+                        detail: Some(last_error.clone()),
+                    });
                     thread::sleep(Duration::from_millis(1500));
                 }
             }

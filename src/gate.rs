@@ -1,10 +1,12 @@
 use crossbeam_queue::ArrayQueue;
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use crate::config::{BLOCK_MS, DEFAULT_NEG_OFFSET, VAD_FRAME_MS, VAD_SR, VAD_WINDOW};
+use crate::config::{
+    BLOCK_MS, DEFAULT_NEG_OFFSET, DEFAULT_THRESHOLD, VAD_FRAME_MS, VAD_SR, VAD_WINDOW,
+};
 use crate::denoise::DpdfNetDenoiser;
 use crate::resample::StreamResampler;
 use crate::vad::SileroVad;
@@ -12,9 +14,13 @@ use crate::vad::SileroVad;
 pub struct SharedStatus {
     prob: AtomicU32,
     rms: AtomicU32,
+    out_rms: AtomicU32,
+    threshold: AtomicU32,
     speech_active: AtomicBool,
     gate_open: AtomicBool,
     gate_enabled: AtomicBool,
+    denoise_enabled: AtomicBool,
+    denoise_model_path: Mutex<Option<PathBuf>>,
     in_dropped: AtomicU64,
     in_overflows: AtomicU64,
     out_status: AtomicU64,
@@ -26,9 +32,13 @@ impl SharedStatus {
         Self {
             prob: AtomicU32::new(0),
             rms: AtomicU32::new(0),
+            out_rms: AtomicU32::new(0),
+            threshold: AtomicU32::new(DEFAULT_THRESHOLD.to_bits()),
             speech_active: AtomicBool::new(false),
             gate_open: AtomicBool::new(false),
             gate_enabled: AtomicBool::new(true),
+            denoise_enabled: AtomicBool::new(false),
+            denoise_model_path: Mutex::new(None),
             in_dropped: AtomicU64::new(0),
             in_overflows: AtomicU64::new(0),
             out_status: AtomicU64::new(0),
@@ -48,14 +58,23 @@ impl SharedStatus {
     pub fn set_rms(&self, value: f32) {
         self.rms.store(value.to_bits(), Ordering::Relaxed);
     }
+    pub fn out_rms(&self) -> f32 {
+        f32::from_bits(self.out_rms.load(Ordering::Relaxed))
+    }
+    pub fn set_out_rms(&self, value: f32) {
+        self.out_rms.store(value.to_bits(), Ordering::Relaxed);
+    }
+    pub fn threshold(&self) -> f32 {
+        f32::from_bits(self.threshold.load(Ordering::Relaxed))
+    }
+    pub fn set_threshold(&self, value: f32) {
+        self.threshold.store(value.to_bits(), Ordering::Relaxed);
+    }
     pub fn speech_active(&self) -> bool {
         self.speech_active.load(Ordering::Relaxed)
     }
     pub fn set_speech_active(&self, value: bool) {
         self.speech_active.store(value, Ordering::Relaxed);
-    }
-    pub fn gate_open(&self) -> bool {
-        self.gate_open.load(Ordering::Relaxed)
     }
     pub fn set_gate_open(&self, value: bool) {
         self.gate_open.store(value, Ordering::Relaxed);
@@ -65,6 +84,23 @@ impl SharedStatus {
     }
     pub fn set_gate_enabled(&self, value: bool) {
         self.gate_enabled.store(value, Ordering::Relaxed);
+    }
+    pub fn denoise_enabled(&self) -> bool {
+        self.denoise_enabled.load(Ordering::Relaxed)
+    }
+    pub fn set_denoise_enabled(&self, value: bool) {
+        self.denoise_enabled.store(value, Ordering::Relaxed);
+    }
+    pub fn denoise_model_path(&self) -> Option<PathBuf> {
+        self.denoise_model_path
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
+    }
+    pub fn set_denoise_model_path(&self, path: Option<PathBuf>) {
+        if let Ok(mut guard) = self.denoise_model_path.lock() {
+            *guard = path;
+        }
     }
     pub fn inc_in_dropped(&self) {
         self.in_dropped.fetch_add(1, Ordering::Relaxed);
@@ -125,6 +161,13 @@ impl GateLogic {
             candidate_frames: 0,
             pending_flush_blocks: 0,
         }
+    }
+
+    pub fn set_threshold(&mut self, threshold: f32) {
+        let threshold = threshold.clamp(0.01, 0.99);
+        self.threshold = threshold;
+        self.neg_threshold = (threshold - DEFAULT_NEG_OFFSET).max(0.01).clamp(0.0, threshold);
+        self.candidate_threshold = (threshold * 0.4).max(0.08).min(threshold);
     }
 
     pub fn update(&mut self, prob: f32) {
@@ -209,12 +252,14 @@ pub struct ProcessorConfig {
 pub struct GateProcessor {
     status: Arc<SharedStatus>,
     out_queue: Arc<ArrayQueue<Vec<f32>>>,
+    sr_in: u32,
     in_ch: usize,
     out_ch: usize,
     in_blocksize: usize,
     out_blocksize: usize,
     vad: SileroVad,
     denoiser: Option<DpdfNetDenoiser>,
+    denoise_active: bool,
     vad_resampler: Option<StreamResampler>,
     den_in_resampler: Option<StreamResampler>,
     den_out_resampler: Option<StreamResampler>,
@@ -256,15 +301,18 @@ impl GateProcessor {
         )?;
         let pre_roll_blocks = (config.pre_roll_ms as f32 / BLOCK_MS).round().max(0.0) as usize;
         let logic = GateLogic::new(config.threshold, None, config.hangover_ms);
+        let denoise_active = denoiser.is_some() && status.denoise_enabled();
         Ok(Self {
             status,
             out_queue,
+            sr_in: config.sr_in,
             in_ch: config.in_ch.max(1),
             out_ch: config.out_ch.max(1),
             in_blocksize: config.in_blocksize.max(1),
             out_blocksize: config.out_blocksize.max(1),
             vad,
             denoiser,
+            denoise_active,
             vad_resampler,
             den_in_resampler,
             den_out_resampler,
@@ -276,6 +324,31 @@ impl GateProcessor {
             pre_roll_blocks,
             logic,
         })
+    }
+
+    fn load_denoiser(&mut self, path: &Path) -> Result<(), String> {
+        let den = DpdfNetDenoiser::new(path)?;
+        self.den_in_resampler =
+            resampler_if_needed(self.sr_in, den.sample_rate as u32, 1, self.in_blocksize)?;
+        self.den_out_resampler =
+            resampler_if_needed(den.sample_rate as u32, self.sr_in, 1, den.hop)?;
+        self.denoiser = Some(den);
+        self.denoise_active = false;
+        self.den_out_buf.clear();
+        Ok(())
+    }
+
+    fn reset_denoise_state(&mut self) {
+        if let Some(den) = self.denoiser.as_mut() {
+            den.reset();
+        }
+        if let Some(resampler) = self.den_in_resampler.as_mut() {
+            resampler.reset();
+        }
+        if let Some(resampler) = self.den_out_resampler.as_mut() {
+            resampler.reset();
+        }
+        self.den_out_buf.clear();
     }
 
     pub fn process_input_block(&mut self, block: &[f32]) -> Result<(), String> {
@@ -294,10 +367,26 @@ impl GateProcessor {
                 as f32
         };
         self.status.set_rms(rms);
+        self.status.set_out_rms(0.0);
 
-        if self.denoiser.is_some() {
+        let want_denoise = self.status.denoise_enabled();
+        if want_denoise
+            && self.denoiser.is_none()
+            && let Some(path) = self.status.denoise_model_path()
+        {
+            self.load_denoiser(&path)?;
+        }
+        if want_denoise && self.denoiser.is_some() {
+            if !self.denoise_active {
+                self.reset_denoise_state();
+                self.denoise_active = true;
+            }
             self.handle_denoised_input(&mono)?;
         } else {
+            if self.denoise_active {
+                self.denoise_active = false;
+                self.reset_denoise_state();
+            }
             let out_block = self.map_channels(block);
             self.process_gate_block(&out_block, &mono)?;
         }
@@ -366,6 +455,10 @@ impl GateProcessor {
     }
 
     fn process_gate_block(&mut self, out_block: &[f32], vad_mono: &[f32]) -> Result<(), String> {
+        let threshold = self.status.threshold();
+        if (self.logic.threshold - threshold).abs() > 1e-6 {
+            self.logic.set_threshold(threshold);
+        }
         let mut vad_samples = process_optional_mono(&mut self.vad_resampler, vad_mono)?;
         if !vad_samples.is_empty() {
             self.vad_buf.append(&mut vad_samples);
@@ -450,6 +543,17 @@ impl GateProcessor {
     }
 
     fn put_out(&self, block: Vec<f32>) {
+        let out_rms = if block.is_empty() {
+            0.0
+        } else {
+            (block
+                .iter()
+                .map(|s| (*s as f64) * (*s as f64))
+                .sum::<f64>()
+                / block.len() as f64)
+                .sqrt() as f32
+        };
+        self.status.set_out_rms(out_rms);
         if let Err(block) = self.out_queue.push(block) {
             let _ = self.out_queue.pop();
             let _ = self.out_queue.push(block);

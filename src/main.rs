@@ -9,6 +9,7 @@ mod onnx;
 mod resample;
 mod tray;
 mod vad;
+mod virtual_mic;
 
 use app::GateApp;
 use config::APP_NAME;

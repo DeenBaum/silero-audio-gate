@@ -51,7 +51,7 @@ fn parse_meta_csv(session: &Session, key: &str) -> Result<Vec<f32>, String> {
 }
 
 /// Streaming wrapper for DPDFNet speech enhancement ONNX models.
-/// The STFT frontend follows the Python DPDFNetDenoiser implementation
+/// The STFT frontend follows the upstream DPDFNetDenoiser implementation
 /// (causal analysis/synthesis with Vorbis window, 50 % overlap).
 pub struct DpdfNetDenoiser {
     session: Session,
