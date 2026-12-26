@@ -4,9 +4,8 @@
 *.download
 models/*.download
 
-# Modell (nicht im Repository; vor Build/Start herunterladen, siehe README)
-models/silero_vad.onnx
-models/*.onnx
+# Modelle (nicht im Repository; werden bei Bedarf heruntergeladen, siehe README)
+models/
 
 # Betriebssystem / Editor
 .DS_Store
