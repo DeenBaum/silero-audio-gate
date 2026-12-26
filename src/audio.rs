@@ -12,7 +12,8 @@ use std::time::Duration;
 
 use crate::gate::{GateProcessor, ProcessorConfig, SharedStatus};
 
-pub const PREFERRED_OUTPUTS: [&str; 9] = [
+pub const PREFERRED_OUTPUTS: [&str; 10] = [
+    "vadgate",
     "cable input",
     "unitra speaker",
     "virtual cable",
@@ -29,6 +30,7 @@ pub struct DeviceInfo {
     pub device: Device,
     pub name: String,
     pub label: String,
+    pub is_default: bool,
 }
 
 fn max_supported_channels<I>(ranges: Result<I, cpal::Error>) -> u16
@@ -40,53 +42,148 @@ where
         .unwrap_or(0)
 }
 
+fn alsa_device_is_hidden(id: &str) -> bool {
+    matches!(
+        id,
+        "null" | "lavrate" | "samplerate" | "speexrate" | "jack" | "oss" | "speex" | "upmix"
+            | "vdownmix"
+    ) || [
+        "dmix:",
+        "dsnoop:",
+        "hw:",
+        "plughw:",
+        "front:",
+        "surround",
+        "hdmi:",
+        "usbstream:",
+    ]
+    .iter()
+    .any(|prefix| id.starts_with(prefix))
+}
+
+fn alsa_display_name(id: &str, description: &str) -> String {
+    if id == "default" {
+        let lower = description.to_lowercase();
+        if lower.contains("pipewire") {
+            return "System default (PipeWire)".to_string();
+        }
+        if lower.contains("pulseaudio") {
+            return "System default (PulseAudio)".to_string();
+        }
+        return "System default audio device".to_string();
+    }
+    description.to_string()
+}
+
 pub fn enumerate_devices() -> Result<(Vec<DeviceInfo>, Vec<DeviceInfo>), String> {
     let host = cpal::default_host();
+    let host_name = host.id().name();
+    let is_alsa_host = host_name.eq_ignore_ascii_case("ALSA");
+    let default_input_id = host
+        .default_input_device()
+        .and_then(|d| d.id().ok())
+        .map(|id| id.to_string());
+    let default_output_id = host
+        .default_output_device()
+        .and_then(|d| d.id().ok())
+        .map(|id| id.to_string());
     let devices = host
         .devices()
         .map_err(|e| format!("Audio devices could not be queried: {e}"))?;
 
     let mut inputs = Vec::new();
     let mut outputs = Vec::new();
-    let mut name_counts: std::collections::HashMap<String, usize> =
+    let mut input_name_counts: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    let mut output_name_counts: std::collections::HashMap<String, usize> =
         std::collections::HashMap::new();
 
     for device in devices {
-        let name = device
+        let device_id = device.id().ok();
+        let id_text = device_id.as_ref().map(|id| id.id()).unwrap_or("");
+        let full_id = device_id.as_ref().map(|id| id.to_string());
+        if is_alsa_host && alsa_device_is_hidden(id_text) {
+            continue;
+        }
+
+        let description = device
             .description()
             .map(|d| d.name().to_string())
             .unwrap_or_else(|_| device.to_string());
-        let count = name_counts.entry(name.clone()).or_insert(0);
-        *count += 1;
-        let label = if *count > 1 {
-            format!("{name} (#{})", *count - 1)
+        let name = if is_alsa_host {
+            alsa_display_name(id_text, &description)
         } else {
-            name.clone()
+            description
         };
+        let is_default = full_id.is_some()
+            && (full_id == default_input_id || full_id == default_output_id);
 
         if max_supported_channels(device.supported_input_configs()) > 0 {
+            let count = input_name_counts.entry(name.clone()).or_insert(0);
+            *count += 1;
+            let mut label = if *count > 1 {
+                format!("{name} (#{})", *count - 1)
+            } else {
+                name.clone()
+            };
+            if is_default {
+                label.push_str(" (default)");
+            }
             inputs.push(DeviceInfo {
                 device: device.clone(),
                 name: name.clone(),
-                label: label.clone(),
+                label,
+                is_default,
             });
         }
         if max_supported_channels(device.supported_output_configs()) > 0 {
-            outputs.push(DeviceInfo { device, name, label });
+            let count = output_name_counts.entry(name.clone()).or_insert(0);
+            *count += 1;
+            let mut label = if *count > 1 {
+                format!("{name} (#{})", *count - 1)
+            } else {
+                name.clone()
+            };
+            if is_default {
+                label.push_str(" (default)");
+            }
+            outputs.push(DeviceInfo {
+                device,
+                name,
+                label,
+                is_default,
+            });
         }
     }
+
+    inputs.sort_by_key(|d| !d.is_default);
+    outputs.sort_by_key(|d| !d.is_default);
     Ok((inputs, outputs))
 }
 
+fn is_virtual_or_monitor_name(name: &str) -> bool {
+    ["steam", "voicemeeter", "cable", "virtual", "monitor", "stereo mix", "loopback"]
+        .iter()
+        .any(|k| name.contains(k))
+}
+
 pub fn preferred_input_index(inputs: &[DeviceInfo]) -> Option<usize> {
+    if let Some(idx) = inputs.iter().position(|dev| {
+        dev.is_default && !is_virtual_or_monitor_name(&dev.name.to_lowercase())
+    }) {
+        return Some(idx);
+    }
     inputs
         .iter()
         .position(|dev| {
             let name = dev.name.to_lowercase();
             (name.contains("mikrofon") || name.contains("microphone"))
-                && !["steam", "voicemeeter", "cable", "virtual"]
-                    .iter()
-                    .any(|k| name.contains(k))
+                && !is_virtual_or_monitor_name(&name)
+        })
+        .or_else(|| {
+            inputs
+                .iter()
+                .position(|dev| !is_virtual_or_monitor_name(&dev.name.to_lowercase()))
         })
         .or_else(|| (!inputs.is_empty()).then_some(0))
 }
@@ -99,6 +196,9 @@ pub fn preferred_output_index(outputs: &[DeviceInfo]) -> Option<usize> {
         {
             return Some(idx);
         }
+    }
+    if let Some(idx) = outputs.iter().position(|dev| dev.is_default) {
+        return Some(idx);
     }
     (!outputs.is_empty()).then_some(0)
 }
@@ -174,6 +274,7 @@ pub struct EngineParams {
     pub pre_roll_ms: u32,
     pub hangover_ms: u32,
     pub gate_enabled: bool,
+    pub denoise_enabled: bool,
     pub denoise_model_path: Option<PathBuf>,
 }
 
@@ -214,6 +315,9 @@ impl AudioEngine {
 
         let status = Arc::new(SharedStatus::new());
         status.set_gate_enabled(params.gate_enabled);
+        status.set_threshold(params.threshold);
+        status.set_denoise_enabled(params.denoise_enabled);
+        status.set_denoise_model_path(params.denoise_model_path.clone());
 
         let out_queue: Arc<ArrayQueue<Vec<f32>>> = Arc::new(ArrayQueue::new(300));
         let (in_tx, in_rx): (Sender<Vec<f32>>, Receiver<Vec<f32>>) = bounded(100);
@@ -294,6 +398,18 @@ impl AudioEngine {
 
     pub fn set_gate_enabled(&self, enabled: bool) {
         self.status.set_gate_enabled(enabled);
+    }
+
+    pub fn set_threshold(&self, threshold: f32) {
+        self.status.set_threshold(threshold);
+    }
+
+    pub fn set_denoise_enabled(&self, enabled: bool) {
+        self.status.set_denoise_enabled(enabled);
+    }
+
+    pub fn set_denoise_model_path(&self, path: Option<PathBuf>) {
+        self.status.set_denoise_model_path(path);
     }
 }
 
@@ -456,4 +572,20 @@ fn build_output_stream(
             None,
         )
         .map_err(|e| format!("Output stream could not be opened: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hides_alsa_plugin_junk_devices() {
+        assert!(!alsa_device_is_hidden("pipewire"));
+        assert!(!alsa_device_is_hidden("pulse"));
+        assert!(alsa_device_is_hidden("null"));
+        assert!(alsa_device_is_hidden("hw:CARD=PCH,DEV=0"));
+        assert!(alsa_device_is_hidden("plughw:CARD=PCH,DEV=0"));
+        assert!(!alsa_device_is_hidden("default"));
+        assert!(!alsa_device_is_hidden("sysdefault:CARD=PCH"));
+    }
 }

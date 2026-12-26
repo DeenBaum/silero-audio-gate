@@ -44,6 +44,13 @@ impl StreamResampler {
         Ok(result.into_iter().next().unwrap_or_default())
     }
 
+    pub fn reset(&mut self) {
+        self.inner.reset();
+        for buf in &mut self.in_buf {
+            buf.clear();
+        }
+    }
+
     pub fn process_planar(&mut self, input: &[Vec<f32>]) -> Result<Vec<Vec<f32>>, String> {
         if input.len() != self.channels {
             return Err(format!(

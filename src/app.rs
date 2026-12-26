@@ -3,7 +3,7 @@ use egui::{
     Align2, Color32, CornerRadius, Frame, Margin, RichText, Sense, Stroke, TextStyle, Vec2, pos2, vec2,
 };
 use std::path::PathBuf;
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 use crate::audio::{
@@ -11,11 +11,13 @@ use crate::audio::{
     preferred_output_index,
 };
 use crate::autostart;
-use crate::config::{APP_NAME, Settings, config_path, load_config, save_config};
+use crate::config::{Settings, config_path, load_config, save_config};
 use crate::model::{
-    DENOISE_MODELS, denoise_model_info, ensure_dpdfnet_model, ensure_model,
+    DENOISE_MODELS, DownloadEvent, DownloadPhase, denoise_model_info, ensure_dpdfnet_model,
+    ensure_model, find_dpdfnet_model,
 };
 use crate::tray::{self, TrayCommand, TrayHandle};
+use crate::virtual_mic::{self, VirtualMicHandle};
 
 const BG: Color32 = Color32::from_rgb(15, 17, 21);
 const CARD: Color32 = Color32::from_rgb(24, 27, 33);
@@ -24,7 +26,6 @@ const TEXT: Color32 = Color32::from_rgb(232, 235, 240);
 const MUTED: Color32 = Color32::from_rgb(145, 152, 164);
 const GREEN: Color32 = Color32::from_rgb(52, 199, 123);
 const BLUE: Color32 = Color32::from_rgb(74, 144, 247);
-const GRAY: Color32 = Color32::from_rgb(118, 125, 136);
 
 pub struct GateApp {
     settings: Settings,
@@ -33,7 +34,7 @@ pub struct GateApp {
     selected_input: Option<usize>,
     selected_output: Option<usize>,
     model_path: Option<PathBuf>,
-    model_rx: Option<Receiver<Result<PathBuf, String>>>,
+    active_download: Option<ActiveDownload>,
     engine: Option<AudioEngine>,
     status_message: String,
     error_message: Option<String>,
@@ -43,8 +44,33 @@ pub struct GateApp {
     next_autostart_try: Instant,
     autostart_enabled: bool,
     tray: Option<TrayHandle>,
+    virtual_mic: Option<VirtualMicHandle>,
+    virtual_mic_status: Option<String>,
+    window_was_minimized: bool,
     level_smooth: f32,
+    out_level_smooth: f32,
     prob_display: f32,
+}
+
+enum DenoiseDownloadAction {
+    StartGate { silent: bool },
+    EnableRunning,
+}
+
+enum DownloadTarget {
+    SileroModel,
+    DenoiseModel { action: DenoiseDownloadAction },
+}
+
+enum DownloadMessage {
+    Progress(DownloadEvent),
+    Finished(Result<PathBuf, String>),
+}
+
+struct ActiveDownload {
+    target: DownloadTarget,
+    rx: Receiver<DownloadMessage>,
+    progress: Option<DownloadEvent>,
 }
 
 impl GateApp {
@@ -56,13 +82,32 @@ impl GateApp {
             settings.gate_disabled = false;
         }
         let mut status_message = "Loading Silero VAD model ...".to_string();
+        let (virtual_mic, virtual_mic_status) = match virtual_mic::ensure_loaded() {
+            Ok(Some(handle)) => (
+                Some(handle),
+                Some("Linux virtual microphone active: VADGate -> VAD-Gate Mikrofon".to_string()),
+            ),
+            Ok(None) => (None, None),
+            Err(err) => (
+                None,
+                Some(format!("Linux virtual microphone unavailable: {err}")),
+            ),
+        };
         let devices = enumerate_selected(&settings.input_device, &settings.output_device)
             .unwrap_or_default();
 
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let result = ensure_model(None);
-            let _ = tx.send(result);
+            let mut on_progress = |event| {
+                let _ = tx.send(DownloadMessage::Progress(event));
+            };
+            let result = ensure_model(None, &mut on_progress);
+            let _ = tx.send(DownloadMessage::Finished(result));
+        });
+        let active_download = Some(ActiveDownload {
+            target: DownloadTarget::SileroModel,
+            rx,
+            progress: None,
         });
 
         let tray = match tray::create_tray(settings.gate_disabled) {
@@ -85,7 +130,7 @@ impl GateApp {
             inputs: devices.inputs,
             outputs: devices.outputs,
             model_path: None,
-            model_rx: Some(rx),
+            active_download,
             engine: None,
             status_message,
             error_message: None,
@@ -95,7 +140,11 @@ impl GateApp {
             next_autostart_try: Instant::now() + Duration::from_millis(100),
             autostart_enabled,
             tray,
+            virtual_mic,
+            virtual_mic_status,
+            window_was_minimized: false,
             level_smooth: 0.0,
+            out_level_smooth: 0.0,
             prob_display: 0.0,
         }
     }
@@ -167,6 +216,49 @@ impl GateApp {
         self.persist_settings();
     }
 
+    fn toggle_noise_suppression(&mut self) {
+        if self
+            .active_download
+            .as_ref()
+            .is_some_and(|download| matches!(download.target, DownloadTarget::DenoiseModel { .. }))
+        {
+            return;
+        }
+        let enable = !self.settings.denoise_enabled;
+        if !enable {
+            self.settings.denoise_enabled = false;
+            if let Some(engine) = &self.engine {
+                engine.set_denoise_enabled(false);
+            }
+            self.persist_settings();
+            return;
+        }
+        if self.engine.is_none() {
+            self.settings.denoise_enabled = true;
+            self.persist_settings();
+            return;
+        }
+        let model_id = self.settings.denoise_model.clone();
+        if denoise_model_info(&model_id).is_none() {
+            self.report_problem(
+                "Noise suppression model",
+                format!("Unknown DPDFNet model: {model_id}"),
+                false,
+            );
+            return;
+        }
+        self.settings.denoise_enabled = true;
+        self.persist_settings();
+        if let Some(path) = find_dpdfnet_model(&model_id) {
+            if let Some(engine) = &self.engine {
+                engine.set_denoise_model_path(Some(path));
+                engine.set_denoise_enabled(true);
+            }
+        } else {
+            self.spawn_denoise_download(&model_id, DenoiseDownloadAction::EnableRunning);
+        }
+    }
+
     fn show_error_dialog(&mut self, status_message: impl Into<String>, message: String) {
         self.status_message = status_message.into();
         self.error_message = Some(message);
@@ -183,12 +275,45 @@ impl GateApp {
 
     fn reset_meters(&mut self) {
         self.level_smooth = 0.0;
+        self.out_level_smooth = 0.0;
         self.prob_display = 0.0;
     }
 
     fn start_gate(&mut self, silent: bool) -> bool {
+        self.start_gate_with_denoise(silent, None)
+    }
+
+    fn spawn_denoise_download(&mut self, model_id: &str, action: DenoiseDownloadAction) {
+        let label = denoise_model_info(model_id)
+            .map(|info| info.label.to_string())
+            .unwrap_or_else(|| model_id.to_string());
+        self.status_message = format!("Preparing noise suppression model {label} ...");
+        let model_id_owned = model_id.to_string();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut on_progress = |event| {
+                let _ = tx.send(DownloadMessage::Progress(event));
+            };
+            let result = ensure_dpdfnet_model(&model_id_owned, &mut on_progress);
+            let _ = tx.send(DownloadMessage::Finished(result));
+        });
+        self.active_download = Some(ActiveDownload {
+            target: DownloadTarget::DenoiseModel { action },
+            rx,
+            progress: None,
+        });
+    }
+
+    fn start_gate_with_denoise(&mut self, silent: bool, preloaded_denoise: Option<PathBuf>) -> bool {
         if self.engine.is_some() {
             return true;
+        }
+        if self
+            .active_download
+            .as_ref()
+            .is_some_and(|download| matches!(download.target, DownloadTarget::DenoiseModel { .. }))
+        {
+            return false;
         }
         let Some(model_path) = self.model_path.clone() else {
             self.report_problem(
@@ -227,16 +352,28 @@ impl GateApp {
                     "Preparing noise suppression model {} ...",
                     info.label
                 );
+            } else {
+                self.report_problem(
+                    "Noise suppression model",
+                    format!("Unknown DPDFNet model: {model_id}"),
+                    silent,
+                );
+                return false;
             }
-            match ensure_dpdfnet_model::<fn(&str)>(&model_id, None) {
-                Ok(path) => Some(path),
-                Err(err) => {
-                    self.report_problem("Noise suppression model", err, silent);
-                    return false;
-                }
+            if let Some(path) = preloaded_denoise {
+                Some(path)
+            } else if let Some(path) = find_dpdfnet_model(&model_id) {
+                Some(path)
+            } else {
+                self.spawn_denoise_download(
+                    &model_id,
+                    DenoiseDownloadAction::StartGate { silent },
+                );
+                return false;
             }
         } else {
-            None
+            // Preload the model if it is already available so runtime toggling is instant.
+            find_dpdfnet_model(&self.settings.denoise_model)
         };
 
         self.status_message = "Starting audio processing ...".to_string();
@@ -248,18 +385,19 @@ impl GateApp {
             pre_roll_ms: self.settings.pre_roll_ms,
             hangover_ms: self.settings.hangover_ms,
             gate_enabled: !self.settings.gate_disabled,
+            denoise_enabled: self.settings.denoise_enabled,
             denoise_model_path: denoise_path,
         };
         match AudioEngine::start(params) {
             Ok(engine) => {
                 let mut route = if engine.sr_in == engine.sr_out {
                     format!(
-                        "{} Hz, {} → {} channels",
+                        "{} Hz, {} -> {} channels",
                         engine.sr_in, engine.in_ch, engine.out_ch
                     )
                 } else {
                     format!(
-                        "{} Hz, {} channels → {} Hz, {} channels (resampling)",
+                        "{} Hz, {} channels -> {} Hz, {} channels (resampling)",
                         engine.sr_in, engine.in_ch, engine.sr_out, engine.out_ch
                     )
                 };
@@ -269,7 +407,7 @@ impl GateApp {
                     route.push_str(&format!(", noise suppression: {}", info.label));
                 }
                 self.status_message =
-                    format!("Running: {}  →  {}  ({})", in_dev.name, out_dev.name, route);
+                    format!("Running: {}  ->  {}  ({})", in_dev.name, out_dev.name, route);
                 self.engine = Some(engine);
                 self.reset_meters();
                 self.persist_settings();
@@ -322,19 +460,53 @@ impl GateApp {
         };
         let level_norm = ((level_db + 60.0) / 60.0).clamp(0.0, 1.0);
         self.level_smooth = level_norm.max(self.level_smooth * 0.80);
+        let out_rms = status.out_rms();
+        let out_level_db = if out_rms > 1e-9 {
+            20.0 * out_rms.log10()
+        } else {
+            -90.0
+        };
+        let out_level_norm = ((out_level_db + 60.0) / 60.0).clamp(0.0, 1.0);
+        self.out_level_smooth = out_level_norm.max(self.out_level_smooth * 0.80);
         if let Some(err) = status.take_error() {
             self.stop_gate(true, Some(err));
         }
     }
 
-    fn poll_model(&mut self) {
-        let result = self
-            .model_rx
-            .as_ref()
-            .and_then(|rx| rx.try_recv().ok());
-        if let Some(result) = result {
-            self.model_rx = None;
-            match result {
+    fn poll_downloads(&mut self) {
+        let finished = {
+            let Some(download) = self.active_download.as_mut() else {
+                return;
+            };
+            let mut finished = None;
+            loop {
+                match download.rx.try_recv() {
+                    Ok(DownloadMessage::Progress(event)) => {
+                        download.progress = Some(event);
+                    }
+                    Ok(DownloadMessage::Finished(result)) => {
+                        finished = Some(result);
+                        break;
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        finished = Some(Err(
+                            "The download thread terminated unexpectedly.".to_string()
+                        ));
+                        break;
+                    }
+                }
+            }
+            finished
+        };
+        let Some(result) = finished else {
+            return;
+        };
+        let Some(active) = self.active_download.take() else {
+            return;
+        };
+        match active.target {
+            DownloadTarget::SileroModel => match result {
                 Ok(path) => {
                     self.model_path = Some(path);
                     if !self.autostart_mode {
@@ -345,7 +517,30 @@ impl GateApp {
                     self.model_path = None;
                     self.show_error_dialog("Silero VAD model is not available.", err);
                 }
-            }
+            },
+            DownloadTarget::DenoiseModel { action } => match result {
+                Ok(path) => match action {
+                    DenoiseDownloadAction::StartGate { silent } => {
+                        self.start_gate_with_denoise(silent, Some(path));
+                    }
+                    DenoiseDownloadAction::EnableRunning => {
+                        if let Some(engine) = &self.engine {
+                            engine.set_denoise_model_path(Some(path));
+                            engine.set_denoise_enabled(true);
+                        }
+                    }
+                },
+                Err(err) => match action {
+                    DenoiseDownloadAction::StartGate { silent } => {
+                        self.report_problem("Noise suppression model", err, silent);
+                    }
+                    DenoiseDownloadAction::EnableRunning => {
+                        self.settings.denoise_enabled = false;
+                        self.persist_settings();
+                        self.report_problem("Noise suppression model", err, false);
+                    }
+                },
+            },
         }
     }
 
@@ -366,6 +561,17 @@ impl GateApp {
         }
     }
 
+    fn handle_minimize_to_tray(&mut self, ctx: &egui::Context) {
+        let minimized = ctx.input(|input| input.viewport().minimized.unwrap_or(false));
+        if minimized
+            && !self.window_was_minimized
+            && self.tray.is_some()
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
+        self.window_was_minimized = minimized;
+    }
+
     fn schedule_autostart_retry(&mut self, ctx: &egui::Context) {
         self.autostart_attempts += 1;
         self.next_autostart_try = Instant::now() + Duration::from_secs(2);
@@ -375,7 +581,11 @@ impl GateApp {
     }
 
     fn poll_autostart(&mut self, ctx: &egui::Context) {
-        if !self.autostart_mode || self.engine.is_some() || self.autostart_attempts >= 5 {
+        if !self.autostart_mode
+            || self.engine.is_some()
+            || self.autostart_attempts >= 5
+            || self.active_download.is_some()
+        {
             return;
         }
         if self.model_path.is_none() || Instant::now() < self.next_autostart_try {
@@ -408,7 +618,7 @@ impl GateApp {
             ui.add_enabled_ui(!running, |ui| {
                 egui::Grid::new("devices_grid")
                     .num_columns(3)
-                    .spacing([12.0, 10.0])
+                    .spacing([12.0, 20.0])
                     .show(ui, |ui| {
                         ui.label(RichText::new("Input (recording source)").color(TEXT));
                         if device_combo(
@@ -449,6 +659,10 @@ impl GateApp {
                         .color(MUTED),
                 );
             }
+            if let Some(status) = &self.virtual_mic_status {
+                ui.add_space(4.0);
+                ui.label(RichText::new(status).size(12.0).color(MUTED));
+            }
         });
     }
 
@@ -477,12 +691,10 @@ impl GateApp {
         let mut threshold = self.settings.threshold;
         let mut pre_roll = self.settings.pre_roll_ms;
         let mut hangover = self.settings.hangover_ms;
-        let mut denoise_enabled = self.settings.denoise_enabled;
         let mut denoise_model = self.settings.denoise_model.clone();
-        let mut autostart_enabled = self.autostart_enabled;
         let mut settings_changed = false;
 
-        card(ui, "VAD settings", |ui| {
+        collapsible_card(ui, "VAD settings", "vad_settings_card", false, |ui| {
             ui.add_enabled_ui(!running, |ui| {
                 draw_vad_grid(
                     ui,
@@ -492,101 +704,60 @@ impl GateApp {
                     &mut settings_changed,
                 );
                 ui.add_space(6.0);
-                if ui
-                    .checkbox(
-                        &mut denoise_enabled,
-                        "Noise suppression (DPDFNet, before VAD)",
-                    )
-                    .changed()
-                {
-                    settings_changed = true;
-                }
-                if denoise_enabled {
-                    draw_denoise_model_row(ui, &mut denoise_model, &mut settings_changed);
-                }
+                draw_denoise_model_row(ui, &mut denoise_model, &mut settings_changed);
             });
-
-            ui.add_space(6.0);
-            if ui
-                .checkbox(
-                    &mut autostart_enabled,
-                    "Start automatically when the PC starts (in the notification area; the gate is activated automatically)",
-                )
-                .changed()
-            {
-                let requested = autostart_enabled;
-                self.apply_autostart_setting(requested, &mut autostart_enabled);
-            }
 
             if settings_changed {
                 self.settings.threshold = threshold.clamp(0.01, 0.99);
                 self.settings.pre_roll_ms = pre_roll.min(2000);
                 self.settings.hangover_ms = hangover.min(2000);
-                self.settings.denoise_enabled = denoise_enabled;
                 self.settings.denoise_model = denoise_model;
                 actions.changed = true;
             }
-            self.autostart_enabled = autostart_enabled;
         });
     }
 
     fn draw_live_monitor_card(&mut self, ui: &mut egui::Ui) {
+        let mut threshold = self.settings.threshold;
+        let mut threshold_changed = false;
         card(ui, "Live monitor", |ui| {
-            let (gate_enabled, speech_active, gate_open) = match &self.engine {
-                Some(engine) => (
-                    engine.status.gate_enabled(),
-                    engine.status.speech_active(),
-                    engine.status.gate_open(),
-                ),
-                None => (!self.settings.gate_disabled, false, false),
-            };
-            let (label, color) = if self.engine.is_none() {
-                ("OFF", GRAY)
-            } else if !gate_enabled {
-                ("PASSTHROUGH", BLUE)
-            } else if gate_open {
-                ("SPEECH", GREEN)
-            } else {
-                ("SILENCE", GRAY)
-            };
-            ui.horizontal(|ui| {
-                let (dot_rect, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
-                ui.painter().circle_filled(dot_rect.center(), 7.5, color);
-                ui.label(RichText::new(label).size(16.0).strong().color(color));
-                ui.with_layout(
-                    egui::Layout::right_to_left(egui::Align::Center),
-                    |ui| {
-                        ui.label(
-                            RichText::new(format!("{:.2}", self.prob_display))
-                                .size(16.0)
-                                .strong()
-                                .color(TEXT),
-                        );
-                    },
-                );
-            });
-            ui.add_space(8.0);
+            let speech_active = self
+                .engine
+                .as_ref()
+                .is_some_and(|engine| engine.status.speech_active());
             ui.label(
                 RichText::new(format!(
                     "Speech probability  (threshold {:.2})",
-                    self.settings.threshold
+                    threshold
                 ))
                 .size(13.0)
                 .color(MUTED),
             );
-            meter(
+            if threshold_meter(
                 ui,
                 self.prob_display,
                 if speech_active { GREEN } else { BLUE },
-                Some(self.settings.threshold),
-            );
+                &mut threshold,
+            ) {
+                threshold_changed = true;
+            }
             ui.add_space(10.0);
             ui.label(RichText::new("Input level").size(13.0).color(MUTED));
-            meter(ui, self.level_smooth, BLUE, None);
+            meter(ui, self.level_smooth, BLUE);
+            ui.add_space(10.0);
+            ui.label(RichText::new("Output level").size(13.0).color(MUTED));
+            meter(ui, self.out_level_smooth, GREEN);
         });
+        if threshold_changed {
+            self.settings.threshold = threshold.clamp(0.01, 0.99);
+            if let Some(engine) = &self.engine {
+                engine.set_threshold(self.settings.threshold);
+            }
+            self.persist_settings();
+        }
     }
 
-    fn draw_controls(&mut self, ui: &mut egui::Ui, running: bool, actions: &mut UiActions) {
+    fn draw_top_toggles(&mut self, ui: &mut egui::Ui, running: bool, actions: &mut UiActions) {
         ui.horizontal(|ui| {
             let start_text = if running { "Stop" } else { "Start" };
             let start_fill = if running {
@@ -596,7 +767,7 @@ impl GateApp {
             };
             if ui
                 .add_sized(
-                    [140.0, 42.0],
+                    [120.0, 38.0],
                     egui::Button::new(RichText::new(start_text).size(16.0).strong())
                         .fill(start_fill),
                 )
@@ -604,16 +775,45 @@ impl GateApp {
             {
                 actions.start_stop_requested = true;
             }
-            let gate_text = tray::toggle_gate_label(self.settings.gate_disabled);
+            let voice_on = !self.settings.gate_disabled;
+            let voice_text = format!("Voice Detection: {}", if voice_on { "ON" } else { "OFF" });
             if ui
                 .add_sized(
-                    [140.0, 42.0],
-                    egui::Button::new(RichText::new(gate_text).size(14.0)),
+                    [190.0, 38.0],
+                    egui::Button::new(RichText::new(voice_text).size(14.0).strong())
+                        .selected(voice_on),
                 )
                 .clicked()
             {
                 actions.toggle_gate_requested = true;
             }
+            let noise_on = self.settings.denoise_enabled;
+            let noise_text = format!(
+                "Noise Suppression: {}",
+                if noise_on { "ON" } else { "OFF" }
+            );
+            if ui
+                .add_sized(
+                    [210.0, 38.0],
+                    egui::Button::new(RichText::new(noise_text).size(14.0).strong())
+                        .selected(noise_on),
+                )
+                .clicked()
+            {
+                actions.toggle_noise_requested = true;
+            }
+            let mut autostart_enabled = self.autostart_enabled;
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let response = ui
+                    .checkbox(&mut autostart_enabled, "Autostart")
+                    .on_hover_text(
+                        "Start automatically when the PC starts (in the notification area; the gate is activated automatically)",
+                    );
+                if response.changed() {
+                    self.apply_autostart_setting(autostart_enabled, &mut autostart_enabled);
+                }
+            });
+            self.autostart_enabled = autostart_enabled;
         });
     }
 
@@ -628,14 +828,20 @@ impl GateApp {
                     .inner_margin(Margin::symmetric(22, 18)),
             )
             .show(ui, |ui| {
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    draw_header(ui);
-                    ui.add_space(14.0);
+                egui::ScrollArea::vertical()
+                    .content_margin(egui::Margin {
+                        left: 0,
+                        right: 16,
+                        top: 0,
+                        bottom: 0,
+                    })
+                    .show(ui, |ui| {
+                    self.draw_top_toggles(ui, running, &mut actions);
+                    ui.add_space(12.0);
 
                     self.draw_audio_devices_card(ui, running, &mut actions);
-                    self.draw_vad_settings_card(ui, running, &mut actions);
                     self.draw_live_monitor_card(ui);
-                    self.draw_controls(ui, running, &mut actions);
+                    self.draw_vad_settings_card(ui, running, &mut actions);
 
                     ui.add_space(8.0);
                     ui.label(
@@ -661,6 +867,9 @@ impl GateApp {
         if actions.toggle_gate_requested {
             self.toggle_gate();
         }
+        if actions.toggle_noise_requested {
+            self.toggle_noise_suppression();
+        }
         if actions.start_stop_requested {
             if self.engine.is_some() {
                 self.stop_gate(false, None);
@@ -668,6 +877,69 @@ impl GateApp {
                 self.start_gate(false);
             }
         }
+    }
+
+    fn draw_download_dialog(&self, ctx: &egui::Context) {
+        let Some(event) = self
+            .active_download
+            .as_ref()
+            .and_then(|download| download.progress.as_ref())
+        else {
+            return;
+        };
+        egui::Window::new("Downloading model")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.set_min_width(460.0);
+                ui.label(RichText::new(&event.label).size(15.0).strong().color(TEXT));
+                ui.add_space(8.0);
+                let phase_text = match event.phase {
+                    DownloadPhase::Connecting => "Connecting to server ...".to_string(),
+                    DownloadPhase::Downloading => "Downloading ...".to_string(),
+                    DownloadPhase::Verifying => "Verifying file ...".to_string(),
+                    DownloadPhase::Retrying => "Download failed, retrying ...".to_string(),
+                };
+                ui.label(RichText::new(phase_text).size(13.0).color(MUTED));
+                ui.add_space(6.0);
+                let fraction = match event.total {
+                    Some(total) if total > 0 => {
+                        (event.downloaded as f32 / total as f32).clamp(0.0, 1.0)
+                    }
+                    _ => 0.0,
+                };
+                let text = match event.total {
+                    Some(total) => format!(
+                        "{} / {}",
+                        format_bytes(event.downloaded),
+                        format_bytes(total)
+                    ),
+                    None => format!("{} downloaded", format_bytes(event.downloaded)),
+                };
+                ui.add(
+                    egui::ProgressBar::new(fraction)
+                        .desired_width(440.0)
+                        .fill(BLUE)
+                        .text(text)
+                        .animate(event.total.is_none() || fraction < 1.0),
+                );
+                if event.max_attempts > 1 {
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "Attempt {} of {}",
+                            event.attempt, event.max_attempts
+                        ))
+                        .size(12.0)
+                        .color(MUTED),
+                    );
+                }
+                if let Some(detail) = &event.detail {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(detail).size(12.0).color(MUTED));
+                }
+            });
     }
 
     fn draw_error_dialog(&mut self, ctx: &egui::Context) {
@@ -702,8 +974,9 @@ impl GateApp {
 
 impl eframe::App for GateApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.poll_model();
+        self.poll_downloads();
         self.poll_tray(ctx);
+        self.handle_minimize_to_tray(ctx);
         self.poll_engine();
         self.poll_autostart(ctx);
         ctx.request_repaint_after(Duration::from_millis(50));
@@ -712,6 +985,7 @@ impl eframe::App for GateApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.draw_ui(ui);
         let ctx = ui.ctx().clone();
+        self.draw_download_dialog(&ctx);
         self.draw_error_dialog(&ctx);
     }
 }
@@ -720,6 +994,7 @@ impl Drop for GateApp {
     fn drop(&mut self) {
         self.persist_settings();
         self.engine.take();
+        self.virtual_mic.take();
         self.tray.take();
     }
 }
@@ -776,10 +1051,42 @@ fn card(ui: &mut egui::Ui, title: &str, add_contents: impl FnOnce(&mut egui::Ui)
     ui.add_space(12.0);
 }
 
-fn meter(ui: &mut egui::Ui, value: f32, color: Color32, marker: Option<f32>) {
-    let desired = Vec2::new(ui.available_width(), 16.0);
-    let (rect, _) = ui.allocate_exact_size(desired, Sense::hover());
-    let painter = ui.painter_at(rect);
+fn collapsible_card(
+    ui: &mut egui::Ui,
+    title: &str,
+    id_salt: &str,
+    default_open: bool,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
+    Frame::new()
+        .fill(CARD)
+        .stroke(Stroke::new(1.0, CARD_BORDER))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::symmetric(16, 14))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            egui::CollapsingHeader::new(
+                RichText::new(title)
+                    .size(14.0)
+                    .strong()
+                    .color(Color32::from_rgb(196, 203, 214)),
+            )
+            .id_salt(id_salt)
+            .default_open(default_open)
+            .show(ui, |ui| {
+                ui.add_space(4.0);
+                add_contents(ui);
+            });
+        });
+    ui.add_space(12.0);
+}
+
+fn paint_meter(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    value: f32,
+    color: Color32,
+) {
     painter.rect_filled(rect, CornerRadius::same(8), Color32::from_rgb(35, 39, 47));
     let value = value.clamp(0.0, 1.0);
     let fill_width = rect.width() * value;
@@ -788,13 +1095,53 @@ fn meter(ui: &mut egui::Ui, value: f32, color: Color32, marker: Option<f32>) {
             egui::Rect::from_min_size(rect.min, Vec2::new(fill_width, rect.height()));
         painter.rect_filled(fill_rect, CornerRadius::same(8), color);
     }
-    if let Some(marker) = marker {
-        let x = rect.left() + rect.width() * marker.clamp(0.0, 1.0);
-        painter.line_segment(
-            [pos2(x, rect.top()), pos2(x, rect.bottom())],
-            Stroke::new(1.5, Color32::from_rgb(225, 230, 238)),
-        );
+}
+
+fn meter(ui: &mut egui::Ui, value: f32, color: Color32) {
+    let desired = Vec2::new(ui.available_width(), 16.0);
+    let (rect, _) = ui.allocate_exact_size(desired, Sense::hover());
+    paint_meter(&ui.painter_at(rect), rect, value, color);
+}
+
+fn threshold_meter(
+    ui: &mut egui::Ui,
+    value: f32,
+    color: Color32,
+    threshold: &mut f32,
+) -> bool {
+    let desired = Vec2::new(ui.available_width(), 16.0);
+    let (rect, response) = ui.allocate_exact_size(desired, Sense::click_and_drag());
+    let painter = ui.painter_at(rect);
+    paint_meter(&painter, rect, value, color);
+
+    let marker_x = rect.left() + rect.width() * threshold.clamp(0.0, 1.0);
+    let near_marker = response
+        .hover_pos()
+        .is_some_and(|pos| (pos.x - marker_x).abs() <= 10.0);
+    let active = near_marker || response.dragged();
+    if active {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
+    painter.line_segment(
+        [pos2(marker_x, rect.top()), pos2(marker_x, rect.bottom())],
+        Stroke::new(if active { 2.5 } else { 1.5 }, Color32::from_rgb(225, 230, 238)),
+    );
+
+    let mut changed = false;
+    if response.dragged() || (response.clicked() && near_marker) {
+        if let Some(pos) = response.interact_pointer_pos() {
+            let fraction = ((pos.x - rect.left()) / rect.width()).clamp(0.01, 0.99);
+            let new_threshold = ((fraction * 100.0).round() / 100.0).clamp(0.01, 0.99);
+            if (new_threshold - *threshold).abs() > 1e-6 {
+                *threshold = new_threshold;
+                changed = true;
+            }
+        }
+    }
+    if near_marker {
+        let _ = response.on_hover_text("Drag to change speech threshold");
+    }
+    changed
 }
 
 #[derive(Default)]
@@ -803,6 +1150,7 @@ struct UiActions {
     refresh_requested: bool,
     start_stop_requested: bool,
     toggle_gate_requested: bool,
+    toggle_noise_requested: bool,
 }
 
 #[derive(Default)]
@@ -834,24 +1182,17 @@ fn matches_saved_device(
             .is_some_and(|device| device.name == saved_name)
 }
 
-fn draw_header(ui: &mut egui::Ui) {
-    ui.horizontal(|ui| {
-        ui.vertical(|ui| {
-            ui.label(
-                RichText::new(APP_NAME)
-                    .size(25.0)
-                    .strong()
-                    .color(TEXT),
-            );
-            ui.label(
-                RichText::new(
-                    "Forwards audio only while Silero VAD detects speech. During silence, digital silence is output.",
-                )
-                .size(13.0)
-                .color(MUTED),
-            );
-        });
-    });
+fn format_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    let value = bytes as f64;
+    if value >= MB {
+        format!("{:.1} MB", value / MB)
+    } else if value >= KB {
+        format!("{:.0} KB", value / KB)
+    } else {
+        format!("{bytes} B")
+    }
 }
 
 fn device_combo(
@@ -937,7 +1278,7 @@ fn draw_denoise_model_row(
     settings_changed: &mut bool,
 ) {
     ui.horizontal(|ui| {
-        ui.label(RichText::new("Model").color(MUTED));
+        ui.label(RichText::new("Noise model").color(MUTED));
         let selected_label = denoise_model_info(denoise_model)
             .map(|m| m.label.to_string())
             .unwrap_or_else(|| denoise_model.clone());
@@ -955,7 +1296,7 @@ fn draw_denoise_model_row(
                 }
             });
         ui.label(
-            RichText::new("(model is downloaded on first start)")
+            RichText::new("(downloaded automatically if missing)")
                 .size(12.0)
                 .color(MUTED),
         );
@@ -981,7 +1322,9 @@ fn select_device_index(
 
 fn output_hint(name: &str) -> &'static str {
     let lower = name.to_lowercase();
-    if lower.contains("cable input") {
+    if lower.contains("vadgate") {
+        "Other programs should select 'VAD-Gate Mikrofon' as the microphone/input."
+    } else if lower.contains("cable input") {
         "Other programs should select 'CABLE Output (VB-Audio Virtual Cable)' as the microphone/input."
     } else if lower.contains("unitra speaker") {
         "Other programs should select 'Unitra Microphone' as the microphone/input (open-source UnitraMic driver, Microsoft-signed)."

@@ -18,7 +18,8 @@ pub const DEFAULT_THRESHOLD: f32 = 0.50;
 pub const DEFAULT_PRE_ROLL_MS: u32 = 250;
 pub const DEFAULT_HANGOVER_MS: u32 = 300;
 pub const DEFAULT_NEG_OFFSET: f32 = 0.15;
-pub const DEFAULT_DENOISE_MODEL: &str = "dpdfnet2_48khz_hr";
+pub const DEFAULT_DENOISE_ENABLED: bool = true;
+pub const DEFAULT_DENOISE_MODEL: &str = "dpdfnet8_48khz_hr";
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Settings {
@@ -43,7 +44,7 @@ impl Default for Settings {
             pre_roll_ms: DEFAULT_PRE_ROLL_MS,
             hangover_ms: DEFAULT_HANGOVER_MS,
             gate_disabled: false,
-            denoise_enabled: false,
+            denoise_enabled: DEFAULT_DENOISE_ENABLED,
             denoise_model: DEFAULT_DENOISE_MODEL.to_string(),
         }
     }
@@ -112,7 +113,8 @@ impl Settings {
             settings.output_device = value.clone();
         }
         settings.gate_disabled = coerce_bool(map.get("gate_disabled"), false);
-        settings.denoise_enabled = coerce_bool(map.get("denoise_enabled"), false);
+        settings.denoise_enabled =
+            coerce_bool(map.get("denoise_enabled"), DEFAULT_DENOISE_ENABLED);
         if let Some(Value::String(model)) = map.get("denoise_model")
             && DENOISE_MODELS.iter().any(|m| m.id == model)
         {
@@ -237,6 +239,7 @@ mod tests {
         assert_eq!(settings.pre_roll_ms, 0);
         assert_eq!(settings.hangover_ms, 2000);
         assert!(!settings.gate_disabled);
+        assert_eq!(settings.denoise_enabled, DEFAULT_DENOISE_ENABLED);
         assert_eq!(settings.denoise_model, DEFAULT_DENOISE_MODEL);
         assert_eq!(settings.input_device, "");
     }

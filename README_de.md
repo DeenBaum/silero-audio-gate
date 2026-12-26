@@ -22,22 +22,14 @@ Das Repository enthält den Rust-Quellcode. Die Audio-Ein-/Ausgabe nutzt `cpal`,
 Silero VAD (und optionale DPDFNet-Rauschunterdrückung) laufen lokal über ONNX
 Runtime (`ort`), und zum Resampling wird `rubato` verwendet.
 
+![Silero VAD Audio-Gate Screenshot](assets/screenshot.png)
+
 > **Hinweis:** Dieses Programm (Code und Dokumentation) wurde mit KI erstellt.
 > Der Autor nutzt es hauptsächlich als Ergänzung zu TeamSpeak 6.
-> Das Programm wurde ursprünglich nur unter Windows getestet; der Rust-Port lässt
-> sich unter Linux bauen und besteht dort die Tests, der Linux-Audiopfad wurde
-> jedoch nicht auf einem Linux-System verifiziert. Die Benutzeroberfläche ist auf
-> Englisch.
-
-## Legacy-Python-Version
-
-`vad_audio_gate.py` ist die frühere Python-/Tkinter-Implementierung. Sie liegt nur
-**als Referenz im Repository und wird nicht mehr gepflegt**. Sie wird nicht für
-den Rust-Build verwendet. Die alten Python-Paketierungs-/Hilfsdateien
-(`build_exe.bat`, `SileroVADAudioGate.spec`, `start.bat`, `requirements.txt`) und
-der Python-Symbolgenerator wurden entfernt; falls benötigt, sind sie in der
-Git-Historie weiterhin verfügbar. Die unterstützte Version ist die Rust-Version
-unten.
+> Das Programm wurde ursprünglich nur unter Windows getestet; es lässt sich unter
+> Linux bauen und besteht dort die Tests. Der Linux-Audiopfad wurde unter Linux
+> Mint (X11/Cinnamon mit PipeWire/PulseAudio) verifiziert; ein ALSA-Fallback ist
+> vorhanden. Die Benutzeroberfläche ist auf Englisch.
 
 ## Voraussetzungen
 
@@ -91,17 +83,46 @@ bevor ein virtuelles Mikrofon als Ausgang genutzt wird.
 
 ### Virtuelles Mikrofon unter Linux (PipeWire/PulseAudio)
 
-Linux braucht kein VB-CABLE; ein virtuelles Mikrofon lässt sich mit `pactl` anlegen
-(PipeWire mit PulseAudio-Kompatibilität oder PulseAudio):
+Linux braucht kein VB-CABLE. Beim Start legt das Programm automatisch ein
+virtuelles Mikrofon per `pactl` (PipeWire mit PulseAudio-Kompatibilität oder
+PulseAudio) an, wenn `pactl` und der Audio-Server verfügbar sind:
+
+- `VADGate`: Ausgang/Wiedergabe-Senke
+- `VAD-Gate Mikrofon`: Aufnahmequelle für andere Programme
+
+Das Programm bevorzugt `VADGate` als Ausgang, sobald vorhanden; andere Programme
+wählen `VAD-Gate Mikrofon` als Mikrofon. Beim Beenden werden die Module wieder
+entladen. Fehlt `pactl` oder können die Module nicht angelegt werden, startet das
+Programm trotzdem und zeigt einen Hinweis in der Karte **Audio devices**. Bereits
+vorhandene Module mit diesen Namen werden übernommen und beim Beenden ebenfalls
+entladen.
+
+Manueller Fallback (z. B. falls das virtuelle Mikrofon nicht automatisch angelegt
+wurde):
 
 ```bash
 pactl load-module module-null-sink sink_name=vadgate sink_properties=device.description=VADGate
-pactl load-module module-remap-source master=vadgate.monitor source_name=vadgate_mic source_properties=device.description="VAD-Gate Mikrofon"
+pactl load-module module-remap-source master=vadgate.monitor source_name=vadgate_mic "source_properties='device.description=\"VAD-Gate Mikrofon\"'"
 ```
 
-Im Programm `VADGate` als Ausgang wählen; andere Programme wählen
-`VAD-Gate Mikrofon` als Mikrofon. Die Module verschwinden nach einem Neustart und
-können z. B. in die Autostart-Konfiguration aufgenommen werden.
+Zum Entfernen übrig gebliebener Module nach einem Absturz oder manuell geladener
+Module ohne Neustart die geladenen Module auflisten und `module-remap-source`
+sowie `module-null-sink` anhand ihrer IDs entladen (zuerst die Remap-Quelle):
+
+```bash
+pactl list short modules | grep -E 'module-(null-sink|remap-source)'
+pactl unload-module <ID von module-remap-source>
+pactl unload-module <ID von module-null-sink>
+```
+
+Oder beide in einem Schritt entladen:
+
+```bash
+pactl list short modules | awk '$2 == "module-remap-source" || $2 == "module-null-sink" { print $1 }' | xargs -r -n1 pactl unload-module
+```
+
+Falls die manuellen `pactl`-Befehle in die Autostart-Konfiguration aufgenommen
+wurden, sie dort ebenfalls entfernen; das Programm verwaltet die Module selbst.
 
 ## Modell herunterladen (Silero VAD)
 
@@ -167,14 +188,12 @@ Erwarteter SHA-256:
    `CABLE Input (VB-Audio Virtual Cable)` wählen. Das Programm erkennt VB-CABLE
    und wählt es automatisch bevorzugt aus. Die Schaltfläche **Refresh** liest die
    verfügbaren Geräte neu ein.
-4. **Start** klicken. Die Karte **Live monitor** zeigt einen farbigen Punkt und
-   eine Zustandskennzeichnung:
-   - `SPEECH` (grün) bei erkannter Sprache,
-   - `SILENCE` (grau) sonst,
-   - `PASSTHROUGH` (blau) bei deaktiviertem Gate,
-   - `OFF` (grau) im gestoppten Zustand.
-   Dieselbe Karte zeigt die aktuelle Sprachwahrscheinlichkeit mit einem Balken
-   (inklusive Schwellenmarkierung) sowie einen Eingangspegel-Balken.
+4. **Start** klicken. Die Karte **Live monitor** zeigt die aktuelle
+   Sprachwahrscheinlichkeit mit einem Balken sowie einen Eingangs- und einen
+   Ausgangspegel-Balken. Die Schwellenmarkierung auf dem
+   Sprachwahrscheinlichkeits-Balken lässt sich mit der Maus direkt verschieben
+   (der Cursor wird über der Markierung zur zeigenden Hand), um die Sprachschwelle
+   auch im laufenden Betrieb anzupassen.
 5. Im Zielprogramm als Mikrofon/Eingang
    `CABLE Output (VB-Audio Virtual Cable)` auswählen. Alternativ kann man in
    Windows unter *Einstellungen → System → Sound → Eingang* `CABLE Output` als
@@ -187,18 +206,19 @@ Wichtig: Die beiden Enden des Kabels nicht verwechseln:
 | Dieses Programm | Ausgang = **CABLE Input** (Wiedergabe) |
 | Andere Programme | Eingang = **CABLE Output** (Aufnahme) |
 
-### Disable gate (Durchleitung)
+### Voice Detection (Durchleitung)
 
-Mit dem Button **Disable gate** lässt sich die VAD-Steuerung abschalten – auch im laufenden Betrieb:
+Der Schalter **Voice Detection** oben im Fenster schaltet die VAD-Steuerung ein
+oder aus – auch im laufenden Betrieb:
 
-- Der Eingang wird dann ohne Sprachprüfung durchgehend an den Ausgang weitergegeben
-  (Bypass, inklusive Stille und ohne Vorlauf/Nachlauf).
-- Die Zustandsanzeige wechselt auf `PASSTHROUGH` (blau); Sprachwahrscheinlichkeit
-  und Eingangspegel werden weiterhin angezeigt.
-- Der Button heißt danach **Enable gate**; ein Klick schaltet das Gate wieder ein.
-- Die Einstellung bleibt über Stopp/Start und Neustarts erhalten. Wird das Gate vor
-  dem Start deaktiviert, startet das Programm direkt im Bypass. Im
-  Autostart-Modus ist das Gate immer aktiv (Bypass wird ausgeschaltet).
+- Ist er aus, wird der Eingang ohne Sprachprüfung durchgehend an den Ausgang
+  weitergegeben (Bypass, inklusive Stille und ohne Vorlauf/Nachlauf).
+- Im Bypass wird der Eingang ohne Sprachprüfung durchgehend weitergegeben;
+  Sprachwahrscheinlichkeit und Eingangspegel werden weiterhin angezeigt.
+- Erneutes Einschalten aktiviert das Gate wieder.
+- Die Einstellung bleibt über Stopp/Start und Neustarts erhalten. Ist die
+  Sprachprüfung vor dem Start deaktiviert, startet das Programm direkt im Bypass.
+  Im Autostart-Modus ist das Gate immer aktiv (Bypass wird ausgeschaltet).
 
 ### Infobereich (Tray)
 
@@ -206,7 +226,10 @@ Mit dem Button **Disable gate** lässt sich die VAD-Steuerung abschalten – auc
   Tray-Menü bietet **„Show window“**, **„Disable gate“ / „Enable gate“** und
   **„Quit“**.
 - Ein Klick auf das Tray-Symbol holt das Fenster ebenfalls in den Vordergrund.
-- Beim Minimieren bleibt das Fenster in der Taskleiste und das Gate läuft weiter.
+- Minimieren blendet das Fenster im Infobereich (Tray) aus, sofern ein Tray-Symbol
+  verfügbar ist; das Gate läuft weiter. Über **Show window** oder Klick auf das
+  Tray-Symbol lässt es sich wiederherstellen. Ohne Tray-Unterstützung bleibt das
+  Fenster minimiert in der Taskleiste.
 - Das Schließen über das **X** beendet das Programm vollständig (inklusive Stopp
   des Gates).
 - Das Programmsymbol ist aus `assets/icon.png` eingebettet (Fenster und Tray).
@@ -215,8 +238,9 @@ Mit dem Button **Disable gate** lässt sich die VAD-Steuerung abschalten – auc
 
 ### Autostart und gespeicherte Einstellungen
 
-In der Karte **VAD settings** gibt es die Checkbox
-**"Start automatically when the PC starts (in the notification area; the gate is activated automatically)"**.
+Oben rechts gibt es die Checkbox **Autostart** (Tooltip:
+„Start automatically when the PC starts (in the notification area; the gate is
+activated automatically)“).
 
 - **Aktivieren:** Das Programm wird beim nächsten Anmelden automatisch gestartet –
   direkt im Infobereich (Tray). Das Gate startet dabei **automatisch** mit den
@@ -246,8 +270,7 @@ beim Autostart wird das Gate zusätzlich automatisch gestartet. Ist das Modell n
 in Vorbereitung oder fehlt ein gespeichertes Gerät beim Autostart (z. B.
 USB-Mikrofon noch nicht bereit), versucht das Programm den Start einige Sekunden
 lang erneut. Der Autostart lässt sich unter Windows auch in der
-Task-Manager-Verwaltung „Start-Apps“ sehen/deaktivieren. Das Format der
-Konfigurationsdatei ist mit der Legacy-Python-Version kompatibel.
+Task-Manager-Verwaltung „Start-Apps“ sehen/deaktivieren.
 
 ### Alternativen zu VB-CABLE
 
@@ -325,17 +348,17 @@ Eingang ─► 10-ms-Blöcke ─► optionale DPDFNet-Rauschunterdrückung (Mono
 
 ## Rauschunterdrückung (DPDFNet)
 
-Mit der Checkbox **„Noise suppression (DPDFNet, before VAD)“** lässt sich eine
-optionale Rauschunterdrückung auf Basis von **DPDFNet** (Ceva-IP) aktivieren. Das
-Modell wird in der Combobox daneben gewählt. Der Denoiser läuft **vor VAD/Gate**:
-Das Gate sieht dadurch entrauschtes Audio, und das entrauschte Signal gelangt an
-den Ausgang. Es ist ein eigener Schalter: **„Disable gate“** schaltet die
-Rauschunterdrückung nicht ab.
+Mit dem Schalter **Noise Suppression** oben im Fenster lässt sich eine optionale
+Rauschunterdrückung auf Basis von **DPDFNet** (Ceva-IP) ein- und ausschalten –
+auch im laufenden Betrieb. Das Modell wird in den **VAD settings** gewählt. Der
+Denoiser läuft **vor VAD/Gate**: Das Gate sieht dadurch entrauschtes Audio, und
+das entrauschte Signal gelangt an den Ausgang. Es ist ein eigener Schalter:
+**Voice Detection** schaltet die Rauschunterdrückung nicht ab.
 
 | Auswahl | Modell-ID | Native Rate | ONNX-Größe | Hinweise |
 |---|---|---|---|---|
-| `DPDFNet-2 (48 kHz)` *(Standard)* | `dpdfnet2_48khz_hr` | 48 kHz | ~10,5 MB | Fullband, gutes Qualität/CPU-Verhältnis |
-| `DPDFNet-8 (48 kHz)` | `dpdfnet8_48khz_hr` | 48 kHz | ~14,9 MB | Fullband, höchste Qualität, mehr CPU-Last |
+| `DPDFNet-2 (48 kHz)` | `dpdfnet2_48khz_hr` | 48 kHz | ~10,5 MB | Fullband, gutes Qualität/CPU-Verhältnis |
+| `DPDFNet-8 (48 kHz)` *(Standard)* | `dpdfnet8_48khz_hr` | 48 kHz | ~14,9 MB | Fullband, höchste Qualität, mehr CPU-Last |
 | `DPDFNet Baseline (16 kHz)` | `baseline` | 16 kHz | ~8,7 MB | Schnellstes 16-kHz-Modell |
 | `DPDFNet-2 (16 kHz)` | `dpdfnet2` | 16 kHz | ~10,2 MB | Ausgewogenes 16-kHz-Modell |
 | `DPDFNet-4 (16 kHz)` | `dpdfnet4` | 16 kHz | ~11,6 MB | Höherwertiges 16-kHz-Modell |
@@ -360,7 +383,9 @@ Rauschunterdrückung nicht ab.
 - **Mono:** DPDFNet verarbeitet einen Kanal; Stereo-Eingang wird auf Mono gemischt
   und das entrauschte Mono-Signal auf alle Ausgangskanäle geschrieben.
 - Modell und Variante lassen sich nur im gestoppten Zustand ändern (wie die
-  übrigen VAD-Einstellungen).
+  übrigen VAD-Einstellungen). Der Schalter **Noise Suppression** selbst
+  funktioniert auch im laufenden Betrieb; fehlt das gewählte Modell, wird es bei
+  Bedarf heruntergeladen.
 
 ## Einstellungen
 
@@ -369,11 +394,14 @@ Rauschunterdrückung nicht ab.
 | Sprachschwelle | 0,50 | 0,01–0,99. Niedriger = empfindlicher (mehr Fehlauslöser bei Rauschen), höher = strenger. |
 | Pre-roll max. | 250 ms | 0–2000 ms. Obergrenze für den adaptiven Vorlauf-Puffer; schützt Wortanfänge. Kleiner = weniger Latenz (0 = maximale Latenzreduzierung, Wortanfänge können abgeschnitten werden). |
 | Nachlauf | 300 ms | 0–2000 ms. Hält das Gate nach der letzten Sprache offen, schützt Satzenden; verlängert nicht die Laufzeit-Latenz. |
-| Noise suppression | aus | Aktiviert die DPDFNet-Rauschunterdrückung vor VAD/Gate (unabhängig von „Disable gate“). |
-| Noise suppression model | DPDFNet-2 (48 kHz) | DPDFNet-Variante (siehe Tabelle oben); wird bei Bedarf automatisch heruntergeladen. |
+| Noise suppression | an | Aktiviert die DPDFNet-Rauschunterdrückung vor VAD/Gate (unabhängig von „Disable gate“). |
+| Noise suppression model | DPDFNet-8 (48 kHz) | DPDFNet-Variante (siehe Tabelle oben); wird bei Bedarf automatisch heruntergeladen. |
 
-Geräte- und VAD-/Rausch-Einstellungen lassen sich nur im gestoppten Zustand ändern.
-Die Autostart-Checkbox kann jederzeit geändert werden.
+Geräteauswahl, Vorlauf, Nachlauf und das Rauschmodell lassen sich nur im
+gestoppten Zustand ändern. Die Sprachschwelle kann auch im laufenden Betrieb durch
+Ziehen der Markierung auf dem Sprachwahrscheinlichkeits-Balken geändert werden.
+Die Schalter **Voice Detection** und **Noise Suppression** oben sowie die
+Autostart-Checkbox können jederzeit geändert werden.
 
 ## Latenz verstehen und reduzieren
 
@@ -455,8 +483,8 @@ Sample-Rate im Zielprogramm 48 kHz und der interne VB-CABLE-Sample-Rate ebenfall
 - **Aussetzer / hohe CPU mit Rauschunterdrückung:** `DPDFNet-2 (48 kHz)` oder
   `DPDFNet Baseline (16 kHz)` statt `DPDFNet-8` wählen; DPDFNet-8 braucht bei
   48 kHz etwa 2,5× so viel CPU wie DPDFNet-2.
-- **Rauschunterdrückung scheint nichts zu tun:** Sie ist unabhängig von „Disable
-  gate“; Checkbox „Noise suppression (DPDFNet, before VAD)“ und Statuszeile prüfen
+- **Rauschunterdrückung scheint nichts zu tun:** Sie ist unabhängig von **Voice
+  Detection**; den Schalter **Noise Suppression** oben und die Statuszeile prüfen
   (dort steht bei laufendem Betrieb das aktive Modell). Die 16-kHz-Modelle
   entfernen Frequenzen über 8 kHz – für Fullband ein 48-kHz-HR-Modell verwenden.
 
@@ -476,8 +504,7 @@ Sample-Rate im Zielprogramm 48 kHz und der interne VB-CABLE-Sample-Rate ebenfall
 | `src/config.rs` | Einstellungsspeicherung (`config.json`) |
 | `src/tray.rs`, `src/autostart.rs` | Tray-Symbol und Autostart-Integration |
 | `assets/icon.png`, `assets/icon.ico` | Programmsymbole (Rust bettet `icon.png` in Fenster und Tray ein) |
-| `.cargo/config.toml` | Lokaler `pkg-config`-Shim für den Build-Rechner; auf Systemen mit echtem `pkg-config` entfernbar |
-| `vad_audio_gate.py` | Legacy-Python-Version (nur Referenz, nicht gepflegt) |
+| `assets/screenshot.png` | Screenshot der Benutzeroberfläche (für diese README verwendet) |
 | `models/silero_vad.onnx` | Silero-VAD-Modell (v6.3, ONNX) – **nicht im Git** (siehe `.gitignore`); wird von der Rust-Binary bei Bedarf automatisch heruntergeladen (siehe „Modell herunterladen“) |
 | `<Datenordner>/models/dpdfnet/*.onnx` | DPDFNet-Rauschunterdrückungsmodelle – **nicht im Git**; werden beim ersten Verwenden einer Variante automatisch heruntergeladen |
 | `README.md`, `README_de.md` | Englische und deutsche Dokumentation |
@@ -495,34 +522,23 @@ Sample-Rate im Zielprogramm 48 kHz und der interne VB-CABLE-Sample-Rate ebenfall
   Modelle auf <https://huggingface.co/Ceva-IP/DPDFNet>, **Apache-2.0** (Ceva-IP).
   Die ONNX-Modelle sind nicht im Git; sie werden bei Bedarf heruntergeladen. Das
   Streaming-STFT-Frontend in `src/denoise.rs` folgt der
-  `DPDFNetDenoiser`-Implementierung aus dem Python-Paket `dpdfnet` 0.6.0
+  `DPDFNetDenoiser`-Implementierung aus dem Upstream-Paket `dpdfnet` 0.6.0
   (Apache-2.0).
-- Vom Rust-Port verwendete Crates (u. a. `eframe`/`egui`, `cpal`, `ort`, `rubato`,
+- Vom Projekt verwendete Rust-Crates (u. a. `eframe`/`egui`, `cpal`, `ort`, `rubato`,
   `rustfft`, `ureq`, `sha2`, `serde`/`serde_json`, `image`, `tray-icon`,
   `crossbeam-channel`/`crossbeam-queue`) unterliegen ihren jeweiligen Lizenzen;
   siehe `Cargo.lock` und die Lizenzangaben der Crates.
-- Die Legacy-Python-Version nutzte `sounddevice` (MIT), `numpy` (BSD-3-Clause),
-  `onnxruntime` (MIT), `soxr` (LGPL-2.1-or-later), `pystray` (LGPL-3.0),
-  `Pillow` (MIT-CMU) und `python-xlib` (LGPL-2.1, nur Linux); es gelten die
-  jeweiligen Lizenzen, falls das Legacy-Skript ausgeführt wird.
 - Die Programmsymbol-Assets `assets/icon.png` und `assets/icon.ico` gehören zu
   diesem Projekt.
 
 ## Lizenz
 
 Der eigene Quellcode, die Dokumentation und die Projekt-Assets (u. a. der
-Rust-Quellcode unter `src/`, `assets/icon.*`, `README.md`, `README_de.md` und das
-Legacy-Skript `vad_audio_gate.py`) stehen unter der **MIT-Lizenz** – siehe
-[`LICENSE`](LICENSE).
+Rust-Quellcode unter `src/`, `assets/icon.*`, `README.md` und `README_de.md`)
+stehen unter der **MIT-Lizenz** – siehe [`LICENSE`](LICENSE).
 
 Die Drittkomponenten und Modelle (Silero-VAD-Modell, DPDFNet-Modelle und
 angelehntes Streaming-Frontend, Rust-Crates, Rust-ONNX-Runtime-Binärdateien)
 unterliegen weiterhin ihren eigenen Lizenzen (siehe oben). Die MIT-Lizenz dieses
 Projekts ersetzt diese nicht; bei einer Weitergabe von Binärdateien oder Modellen
 sind die Bedingungen der Drittkomponenten zusätzlich zu beachten.
-
-## Rechtlicher Hinweis
-
-Das Programm verarbeitet und leitet Audioinhalte weiter. Werden Stimmen Dritter
-aufgezeichnet oder weitergegeben, sind die anwendbaren Datenschutz- und
-Medienrechte zu beachten (z. B. Einwilligung der Betroffenen).

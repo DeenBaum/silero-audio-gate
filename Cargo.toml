@@ -9,7 +9,7 @@ license = "MIT"
 eframe = { version = "0.38", default-features = false, features = ["glow", "x11", "wayland", "default_fonts"] }
 egui = "0.38"
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "download-binaries", "tls-rustls", "copy-dylibs"] }
-cpal = "0.18"
+cpal = { version = "0.18", features = ["pulseaudio"] }
 rubato = "0.16"
 crossbeam-channel = "0.5"
 crossbeam-queue = "0.3"
