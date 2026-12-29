@@ -7,9 +7,17 @@ pub fn autostart_command() -> String {
 }
 
 #[cfg(windows)]
+fn reg_command() -> std::process::Command {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let mut cmd = std::process::Command::new("reg");
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd
+}
+
+#[cfg(windows)]
 pub fn is_autostart_enabled() -> bool {
-    use std::process::Command;
-    Command::new("reg")
+    reg_command()
         .args([
             "query",
             r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
@@ -23,9 +31,8 @@ pub fn is_autostart_enabled() -> bool {
 
 #[cfg(windows)]
 pub fn set_autostart_enabled(enabled: bool) -> Result<(), String> {
-    use std::process::Command;
     let output = if enabled {
-        Command::new("reg")
+        reg_command()
             .args([
                 "add",
                 r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
@@ -39,7 +46,7 @@ pub fn set_autostart_enabled(enabled: bool) -> Result<(), String> {
             ])
             .output()
     } else {
-        Command::new("reg")
+        reg_command()
             .args([
                 "delete",
                 r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
